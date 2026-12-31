@@ -2,8 +2,9 @@
 
 #include "EnumIDList.h"
 #include "FolderHelpers.h"
-#include "ListContextMenu.h"
 #include "Log.h"
+#include "ModuleHelpers.h"
+#include "OpenContextMenu.h"
 
 #include <propkey.h>
 #include <propvarutil.h>
@@ -19,15 +20,22 @@ using Microsoft::WRL::ComPtr;
 using ModuleContents::Entry;
 using ModuleContents::Kind;
 using ModuleContents::List;
+using ModuleContents::Status;
 using namespace FolderHelpers;
 
 namespace {
-// An export that has only an ordinal is named by it, as in "#12", the way GetProcAddress and .def files write it.
+// A function that has only an ordinal is named by it, as in "#12", the way GetProcAddress and .def files write it.
 std::wstring NameOf(const Entry& entry) {
-    if (entry.kind == Kind::Export && entry.name.empty()) {
+    if ((entry.kind == Kind::Export || entry.kind == Kind::Import) && entry.name.empty()) {
         return L"#" + std::to_wstring(entry.ordinal);
     }
     return entry.name;
+}
+
+// An item's parsing name within its folder. A module can import functions of the same name from several modules,
+// so an import's parsing name includes the module, the way debuggers write it: "KERNEL32.dll!CreateFileW".
+std::wstring ParsingNameOf(const Entry& entry) {
+    return entry.kind == Kind::Import ? entry.module + L"!" + NameOf(entry) : NameOf(entry);
 }
 
 std::wstring HexText(DWORD value) {
@@ -55,8 +63,32 @@ std::wstring AccessText(DWORD characteristics) {
     return text;
 }
 
+// Empty when there is nothing to report: the item goes where it should, or wasn't checked.
+std::wstring StatusText(const Entry& entry) {
+    switch (entry.status) {
+    case Status::NotResolvedYet:
+        return L"Not resolved yet";
+    case Status::ModuleNotLoaded:
+        return L"Module not loaded";
+    case Status::Redirected:
+        return L"Redirected";
+    default:
+        return {};
+    }
+}
+
 int CompareRvas(const Entry& entry1, const Entry& entry2) {
     return CompareValues(entry1.rva, entry2.rva);
+}
+
+int CompareNames(const Entry& entry1, const Entry& entry2) {
+    return StrCmpLogicalW(NameOf(entry1).c_str(), NameOf(entry2).c_str());
+}
+
+// Imports by the module they import from, then by name.
+int CompareImportedFrom(const Entry& entry1, const Entry& entry2) {
+    const int result = CompareStringOrdinal(entry1.module.c_str(), -1, entry2.module.c_str(), -1, TRUE) - CSTR_EQUAL;
+    return result != 0 ? result : CompareNames(entry1, entry2);
 }
 
 // Identity of an item within its folder.
@@ -67,6 +99,9 @@ int CompareIdentities(const Entry& entry1, const Entry& entry2) {
     case Kind::Export:
         // Unique within a module; names aren't, since an export can have none.
         return CompareValues(entry1.ordinal, entry2.ordinal);
+    case Kind::Import:
+        // Each import has its own import address table entry.
+        return CompareRvas(entry1, entry2);
     default:
         // Section names needn't be unique, and empty sections can share an address.
         if (const int result = CompareRvas(entry1, entry2); result != 0) {
@@ -79,10 +114,25 @@ int CompareIdentities(const Entry& entry1, const Entry& entry2) {
 int CompareAllFields(const Entry& entry1, const Entry& entry2) {
     auto fields = [](const Entry& entry) {
         return std::tie(entry.kind, entry.list, entry.ordinal, entry.rva, entry.size, entry.characteristics,
-            entry.name, entry.forwardedTo);
+            entry.address, entry.status, entry.delayLoaded, entry.name, entry.forwardedTo, entry.module, entry.target);
     };
     const auto order = fields(entry1) <=> fields(entry2);
     return order < 0 ? -1 : order > 0 ? 1 : 0;
+}
+
+HRESULT MakeOpenMenu(std::vector<Pidl::UniqueAbsolute> folders, const wchar_t* help, REFIID riid, void** ppv) {
+    auto menu = Microsoft::WRL::Make<OpenContextMenu>(std::move(folders), help);
+    RETURN_IF_NULL_ALLOC(menu);
+    return menu.CopyTo(riid, ppv);
+}
+
+// The loaded module that an import opens: the one calls to it go to, or, if it isn't resolved, the one it imports
+// from. nullopt if there is none.
+std::optional<ModuleHelpers::ModuleInfo> ModuleOpenedBy(const Entry& import) {
+    if (import.status == Status::Ok || import.status == Status::Redirected) {
+        return import.target.empty() ? std::nullopt : ModuleHelpers::FindLoadedModule(import.target);
+    }
+    return ModuleHelpers::FindLoadedModuleNamed(import.module);
 }
 
 struct ColumnDef {
@@ -120,8 +170,38 @@ constexpr ColumnDef kExportColumns[] = {
     { L"Forwarded to", kTextColumn, 32, nullptr, [](const Entry& entry, void*) {
         return entry.forwardedTo;
     }},
+    { L"Status", kTextColumn, 16, nullptr, [](const Entry& entry, void*) {
+        return StatusText(entry);
+    }},
     { L"RVA", kOptionalTextColumn, 10, nullptr, [](const Entry& entry, void*) {
         return entry.forwardedTo.empty() ? HexText(entry.rva) : std::wstring();
+    }, CompareRvas },
+};
+
+// Imports read from a module's file only have names; where they go is known only in memory.
+constexpr ColumnDef kImportColumns[] = {
+    { L"Name", kTextColumn, 32, &PKEY_ItemNameDisplay, NameText },
+    // Sorting by module keeps each module's imports together.
+    { L"From", kTextColumn, 24, nullptr, [](const Entry& entry, void*) {
+        return entry.module;
+    }, CompareImportedFrom },
+    { L"Delay-loaded", kTextColumn, 12, nullptr, [](const Entry& entry, void*) {
+        return std::wstring(entry.delayLoaded ? L"Yes" : L"");
+    }},
+    { L"Address", kTextColumn, 18, nullptr, [](const Entry& entry, void*) {
+        return entry.address ? AddressText(entry.address) : std::wstring();
+    }, [](const Entry& entry1, const Entry& entry2) {
+        return CompareValues(entry1.address, entry2.address);
+    }},
+    { L"Goes to", kTextColumn, 24, nullptr, [](const Entry& entry, void*) {
+        return std::wstring(PathFindFileNameW(entry.target.c_str()));
+    }},
+    { L"Status", kTextColumn, 16, nullptr, [](const Entry& entry, void*) {
+        return StatusText(entry);
+    }},
+    // Where the module keeps the address of the function: its import address table entry.
+    { L"Slot RVA", kOptionalTextColumn, 10, nullptr, [](const Entry& entry, void*) {
+        return HexText(entry.rva);
     }, CompareRvas },
 };
 
@@ -149,13 +229,21 @@ constexpr ColumnDef kSectionColumns[] = {
 constexpr UINT kColumnName = 0;
 // Sections are listed in the order they are in memory.
 constexpr UINT kColumnSectionAddress = 1;
+constexpr UINT kColumnImportFrom = 1;
 
 // The columns of the folder that shows list, or of the module's own folder for nullopt.
 std::span<const ColumnDef> ColumnsOf(std::optional<List> list) {
     if (!list) {
         return kListColumns;
     }
-    return *list == List::Exports ? std::span<const ColumnDef>(kExportColumns) : kSectionColumns;
+    switch (*list) {
+    case List::Exports:
+        return kExportColumns;
+    case List::Imports:
+        return kImportColumns;
+    default:
+        return kSectionColumns;
+    }
 }
 
 // The kind of the items in the folder that shows list, or in the module's own folder for nullopt.
@@ -163,17 +251,25 @@ Kind ItemKindOf(std::optional<List> list) {
     if (!list) {
         return Kind::List;
     }
-    return *list == List::Exports ? Kind::Export : Kind::Section;
+    switch (*list) {
+    case List::Exports:
+        return Kind::Export;
+    case List::Imports:
+        return Kind::Import;
+    default:
+        return Kind::Section;
+    }
 }
 } // namespace
 
 HRESULT ModuleContentsFolder::RuntimeClassInitialize(PCIDLIST_ABSOLUTE pidl, std::wstring parsingName,
-    std::wstring modulePath, void* baseAddress, std::optional<List> list) {
+    std::wstring modulePath, void* baseAddress, bool loaded, std::optional<List> list) {
     pidl_.reset(ILCloneFull(pidl));
     RETURN_IF_NULL_ALLOC(pidl_);
     parsingName_ = std::move(parsingName);
     modulePath_ = std::move(modulePath);
     baseAddress_ = baseAddress;
+    loaded_ = loaded;
     list_ = list;
     return S_OK;
 }
@@ -192,9 +288,37 @@ bool ModuleContentsFolder::AreItems(UINT cidl, PCUITEMID_CHILD_ARRAY apidl) cons
 
 std::optional<std::vector<Entry>> ModuleContentsFolder::ReadEntries() const {
     if (!list_) {
-        return std::vector<Entry>{ ModuleContents::ListEntry(List::Exports), ModuleContents::ListEntry(List::Sections) };
+        std::vector<Entry> lists;
+        for (List list : ModuleContents::kLists) {
+            lists.push_back(ModuleContents::ListEntry(list));
+        }
+        return lists;
     }
-    return ModuleContents::ReadList(modulePath_, *list_);
+    return ModuleContents::ReadList(modulePath_, baseAddress_, loaded_, *list_);
+}
+
+std::vector<Pidl::UniqueAbsolute> ModuleContentsFolder::ImportedModules(UINT cidl,
+    PCUITEMID_CHILD_ARRAY apidl) const {
+    // This folder is a list in a module in the Explorer Modules folder, which holds the modules.
+    Pidl::UniqueAbsolute modulesFolder(ILCloneFull(pidl_.get()));
+    THROW_IF_NULL_ALLOC(modulesFolder);
+    ILRemoveLastID(modulesFolder.get());
+    ILRemoveLastID(modulesFolder.get());
+
+    std::vector<void*> opened;
+    std::vector<Pidl::UniqueAbsolute> modules;
+    for (UINT i = 0; i < cidl; ++i) {
+        const auto module = ModuleOpenedBy(*EntryOf(apidl[i]));
+        if (!module || std::ranges::find(opened, module->baseAddress) != opened.end()) {
+            continue;
+        }
+        auto item = Pidl::Create(module->path, module->baseAddress, module->size, module->loadTime);
+        THROW_IF_NULL_ALLOC(item);
+        modules.emplace_back(ILCombine(modulesFolder.get(), item.get()));
+        THROW_IF_NULL_ALLOC(modules.back());
+        opened.push_back(module->baseAddress);
+    }
+    return modules;
 }
 
 IFACEMETHODIMP ModuleContentsFolder::GetClassID(CLSID* classId) {
@@ -231,7 +355,8 @@ IFACEMETHODIMP ModuleContentsFolder::ParseDisplayName(HWND hwnd, IBindCtx* bindC
     }
     *pidl = nullptr;
 
-    // Accepts an item's name, which may go on with a backslash and a name inside the item: "Exports\CreateFileW".
+    // Accepts an item's parsing name, which may go on with a backslash and a name inside the item:
+    // "Exports\CreateFileW".
     const std::wstring_view displayNameView(displayName);
     const size_t separator = displayNameView.find(L'\\');
     const std::wstring name(displayNameView.substr(0, separator));
@@ -243,7 +368,7 @@ IFACEMETHODIMP ModuleContentsFolder::ParseDisplayName(HWND hwnd, IBindCtx* bindC
     // Section names needn't be unique; this finds the first.
     auto find = [&](BOOL ignoreCase) {
         return std::ranges::find_if(*entries, [&](const Entry& entry) {
-            return CompareStringOrdinal(NameOf(entry).c_str(), -1, name.c_str(), -1, ignoreCase) == CSTR_EQUAL;
+            return CompareStringOrdinal(ParsingNameOf(entry).c_str(), -1, name.c_str(), -1, ignoreCase) == CSTR_EQUAL;
         });
     };
     auto found = find(FALSE);
@@ -258,7 +383,7 @@ IFACEMETHODIMP ModuleContentsFolder::ParseDisplayName(HWND hwnd, IBindCtx* bindC
     RETURN_IF_NULL_ALLOC(item);
 
     if (separator != std::wstring_view::npos) {
-        // Exports and sections have nothing inside them.
+        // Only the lists have something inside them.
         if (found->kind != Kind::List) {
             return HRESULT_FROM_WIN32(ERROR_PATH_NOT_FOUND);
         }
@@ -316,7 +441,7 @@ IFACEMETHODIMP ModuleContentsFolder::BindToObject(PCUIDLIST_RELATIVE pidl, IBind
     if (!entry) {
         return E_INVALIDARG;
     }
-    // Exports and sections have nothing inside them.
+    // Only the lists have something inside them.
     if (entry->kind != Kind::List) {
         return E_NOINTERFACE;
     }
@@ -326,7 +451,7 @@ IFACEMETHODIMP ModuleContentsFolder::BindToObject(PCUIDLIST_RELATIVE pidl, IBind
     RETURN_IF_NULL_ALLOC(listPidl);
     ComPtr<IShellFolder> list;
     RETURN_IF_FAILED(Microsoft::WRL::MakeAndInitialize<ModuleContentsFolder>(&list, listPidl.get(),
-        parsingName_ + L"\\" + NameOf(*entry), modulePath_, baseAddress_, entry->list));
+        parsingName_ + L"\\" + ParsingNameOf(*entry), modulePath_, baseAddress_, loaded_, entry->list));
     PCUIDLIST_RELATIVE rest = ILNext(pidl);
     return ILIsEmpty(rest) ? list.CopyTo(riid, ppv) : list->BindToObject(rest, bindCtx, riid, ppv);
 } CATCH_RETURN();
@@ -397,7 +522,7 @@ IFACEMETHODIMP ModuleContentsFolder::GetAttributesOf(UINT cidl, PCUITEMID_CHILD_
         if (!AreItems(cidl, apidl)) {
             return E_INVALIDARG;
         }
-        // The lists are folders. Exports and sections have nothing inside them.
+        // The lists are folders. What is in them has nothing inside it.
         attributes = list_ ? 0 : SFGAO_FOLDER;
     }
     *rgfInOut = *rgfInOut ? (*rgfInOut & attributes) : attributes;
@@ -416,22 +541,22 @@ IFACEMETHODIMP ModuleContentsFolder::GetUIObjectOf(HWND, UINT cidl, PCUITEMID_CH
     if (!AreItems(cidl, apidl)) {
         return E_INVALIDARG;
     }
-    // Exports and sections have no icon of their own, and no commands. The lists have a folder's icon, and open.
-    if (list_) {
-        return E_NOINTERFACE;
-    }
-    if (cidl == 1 && IsEqualIID(riid, IID_IExtractIconW)) {
-        return SHCreateFileExtractIconW(NameOf(*EntryOf(apidl[0])).c_str(), FILE_ATTRIBUTE_DIRECTORY, riid, ppv);
-    }
-    if (IsEqualIID(riid, IID_IContextMenu)) {
-        std::vector<Pidl::UniqueAbsolute> lists;
-        for (UINT i = 0; i < cidl; ++i) {
-            lists.emplace_back(ILCombine(pidl_.get(), apidl[i]));
-            RETURN_IF_NULL_ALLOC(lists.back());
+    // The lists have a folder's icon, and open. Imports open the module they go to, which is what double-clicking
+    // them does. Exports and sections have no icon of their own, and no commands.
+    if (!list_) {
+        if (cidl == 1 && IsEqualIID(riid, IID_IExtractIconW)) {
+            return SHCreateFileExtractIconW(NameOf(*EntryOf(apidl[0])).c_str(), FILE_ATTRIBUTE_DIRECTORY, riid, ppv);
         }
-        auto menu = Microsoft::WRL::Make<ListContextMenu>(std::move(lists));
-        RETURN_IF_NULL_ALLOC(menu);
-        return menu.CopyTo(riid, ppv);
+        if (IsEqualIID(riid, IID_IContextMenu)) {
+            std::vector<Pidl::UniqueAbsolute> lists;
+            for (UINT i = 0; i < cidl; ++i) {
+                lists.emplace_back(ILCombine(pidl_.get(), apidl[i]));
+                RETURN_IF_NULL_ALLOC(lists.back());
+            }
+            return MakeOpenMenu(std::move(lists), L"Opens the list.", riid, ppv);
+        }
+    } else if (list_ == List::Imports && IsEqualIID(riid, IID_IContextMenu)) {
+        return MakeOpenMenu(ImportedModules(cidl, apidl), L"Opens the module that the import goes to.", riid, ppv);
     }
     return E_NOINTERFACE;
 } CATCH_RETURN();
@@ -444,9 +569,12 @@ IFACEMETHODIMP ModuleContentsFolder::GetDisplayNameOf(PCUITEMID_CHILD pidl, SHGD
     if (!entry) {
         return E_INVALIDARG;
     }
-    // An item's name is also its parsing name in the folder, which ParseDisplayName accepts.
-    std::wstring text = NameOf(*entry);
-    if ((flags & SHGDN_FORPARSING) && !(flags & SHGDN_INFOLDER)) {
+    if (!(flags & SHGDN_FORPARSING)) {
+        return MakeStrRet(NameOf(*entry).c_str(), name);
+    }
+    // The parsing name, which ParseDisplayName accepts.
+    std::wstring text = ParsingNameOf(*entry);
+    if (!(flags & SHGDN_INFOLDER)) {
         text = parsingName_ + L"\\" + text;
     }
     return MakeStrRet(text.c_str(), name);
@@ -469,7 +597,9 @@ IFACEMETHODIMP ModuleContentsFolder::EnumSearches(IEnumExtraSearch**) {
 
 IFACEMETHODIMP ModuleContentsFolder::GetDefaultColumn(DWORD, ULONG* sort, ULONG* display) {
     if (sort) {
-        *sort = list_ == List::Sections ? kColumnSectionAddress : kColumnName;
+        *sort = list_ == List::Sections ? kColumnSectionAddress
+            : list_ == List::Imports ? kColumnImportFrom
+            : kColumnName;
     }
     if (display) {
         *display = kColumnName;

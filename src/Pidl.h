@@ -12,15 +12,15 @@
 // terminator. There are two kinds:
 //   - Module items, in the Explorer Modules folder (ModuleFolder): [cb][PidlData][path, NUL-terminated]
 //     Each is one load of a module: a module that is unloaded and loaded again becomes a second item.
-//   - Items inside a module (ModuleContentsFolder): its lists, and the exports and sections in them.
-//     [cb][EntryData][name, NUL-terminated][forwarded to, NUL-terminated]
+//   - Items inside a module (ModuleContentsFolder): its lists, and the exports, imports, and sections in them.
+//     [cb][EntryData][name][forwarded to][module][target], each string NUL-terminated
 namespace Pidl {
 constexpr DWORD kSignature = 0x4C444F4D; // 'MODL'
 // Bump when the layout changes; PIDLs persisted by Explorer with another version are rejected.
 constexpr WORD kVersion = 2;
 
 constexpr DWORD kEntrySignature = 0x45444F4D; // 'MODE'
-constexpr WORD kEntryVersion = 1;
+constexpr WORD kEntryVersion = 2;
 
 #pragma pack(push, 1)
 struct PidlData {
@@ -46,12 +46,15 @@ struct EntryData {
     DWORD rva;
     DWORD size;
     DWORD characteristics;
-    // The NUL-terminated name and forwardedTo follow.
+    UINT64 address;
+    WORD status;
+    WORD delayLoaded;
+    // The NUL-terminated name, forwardedTo, module, and target follow.
 };
 #pragma pack(pop)
 
 static_assert(sizeof(PidlData) == 34, "PidlData is part of persisted PIDLs; its layout must not change");
-static_assert(sizeof(EntryData) == 24, "EntryData is part of persisted PIDLs; its layout must not change");
+static_assert(sizeof(EntryData) == 36, "EntryData is part of persisted PIDLs; its layout must not change");
 
 // Owned PIDLs. These keep the __unaligned qualifier of the PIDL types, which wil::unique_cotaskmem_ptr loses.
 using UniqueAbsolute = wil::unique_any<PIDLIST_ABSOLUTE, decltype(&::ILFree), ::ILFree>;
@@ -77,6 +80,7 @@ UINT64 GetUnloadTime(PCUIDLIST_RELATIVE pidl);
 // Returns an empty PIDL if the strings are too long to fit in an item ID.
 UniqueChild CreateEntry(const ModuleContents::Entry& entry);
 
-// The item inside a module that the first ID of pidl is, or nullopt if it isn't one, or is malformed.
+// The item inside a module that the first ID of pidl is, or nullopt if it isn't one, or is malformed. An item's
+// fields are what was read when it was listed; the module may have changed since.
 std::optional<ModuleContents::Entry> GetEntry(PCUIDLIST_RELATIVE pidl);
 } // namespace Pidl

@@ -13,6 +13,7 @@
 #include <shellapi.h>
 #include <shlobj.h>
 #include <shlwapi.h>
+#include <winver.h>
 #include <wil/resource.h>
 #include <wrl.h>
 #include <algorithm>
@@ -333,6 +334,24 @@ public:
     IFACEMETHODIMP SetToolbarItems(LPTBBUTTONSB, UINT, UINT) override { return E_NOTIMPL; }
 };
 
+// The verb of the command that double-clicking the item runs, or empty if there is none or it is disabled.
+std::wstring DefaultVerb(IShellFolder* folder, PCUITEMID_CHILD item) {
+    constexpr UINT kFirst = 100;
+    ComPtr<IContextMenu> menu;
+    wil::unique_hmenu popup(CreatePopupMenu());
+    if (FAILED(folder->GetUIObjectOf(nullptr, 1, &item, IID_IContextMenu, nullptr, &menu)) ||
+        FAILED(menu->QueryContextMenu(popup.get(), 0, kFirst, kFirst + 50, CMF_DEFAULTONLY))) {
+        return {};
+    }
+    const UINT id = GetMenuDefaultItem(popup.get(), FALSE, 0);
+    wchar_t verb[64] = {};
+    if (id == static_cast<UINT>(-1) || FAILED(menu->GetCommandString(id - kFirst, GCS_VERBW, nullptr,
+            reinterpret_cast<LPSTR>(verb), ARRAYSIZE(verb)))) {
+        return {};
+    }
+    return verb;
+}
+
 // Whether the item's context menu has an enabled Unload command.
 bool CanUnload(IShellFolder* folder, PCUITEMID_CHILD item) {
     constexpr UINT kFirst = 100;
@@ -372,7 +391,7 @@ std::vector<BYTE> MakeRawItem(DWORD signature, WORD version, const wchar_t* path
 // Builds the ID of an item inside a module: export 7 at 0x1000, named by the strings.
 std::vector<BYTE> MakeRawEntry(DWORD signature, WORD version, ModuleContents::Kind kind, WORD list,
     const wchar_t* strings, size_t stringBytes) {
-    const Pidl::EntryData data = { signature, version, static_cast<WORD>(kind), list, 7, 0x1000, 0, 0 };
+    const Pidl::EntryData data = { signature, version, static_cast<WORD>(kind), list, 7, 0x1000, 0, 0, 0, 0, 0 };
     return MakeRawId(data, strings, stringBytes);
 }
 
@@ -438,18 +457,31 @@ std::vector<std::wstring> FileListOf(IDataObject* data) {
     return paths;
 }
 
-// Redirects the DLL's calls to an imported function by rewriting its import address table entry.
+IMAGE_NT_HEADERS* HeadersOf(HMODULE module) {
+    auto base = reinterpret_cast<BYTE*>(module);
+    return reinterpret_cast<IMAGE_NT_HEADERS*>(base + reinterpret_cast<IMAGE_DOS_HEADER*>(base)->e_lfanew);
+}
+
+// Writes to a loaded module's tables, which the loader made read-only.
+template <typename T>
+void WriteProtected(T* at, T value) {
+    DWORD protection = 0;
+    VirtualProtect(at, sizeof(T), PAGE_READWRITE, &protection);
+    *at = value;
+    VirtualProtect(at, sizeof(T), protection, &protection);
+}
+
+// Redirects a module's calls to an imported function by rewriting its import address table entry, as a hook does.
 class ImportPatch {
 public:
     ImportPatch(HMODULE module, void* original, void* replacement) : original_(original) {
         auto base = reinterpret_cast<BYTE*>(module);
-        auto headers = reinterpret_cast<IMAGE_NT_HEADERS*>(base + reinterpret_cast<IMAGE_DOS_HEADER*>(base)->e_lfanew);
-        const auto& imports = headers->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_IMPORT];
+        const auto& imports = HeadersOf(module)->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_IMPORT];
         for (auto dll = reinterpret_cast<IMAGE_IMPORT_DESCRIPTOR*>(base + imports.VirtualAddress); dll->Name; ++dll) {
             for (auto slot = reinterpret_cast<void**>(base + dll->FirstThunk); *slot; ++slot) {
                 if (*slot == original) {
                     slot_ = slot;
-                    Write(replacement);
+                    WriteProtected(slot_, replacement);
                     return;
                 }
             }
@@ -458,7 +490,7 @@ public:
 
     ~ImportPatch() {
         if (slot_) {
-            Write(original_);
+            WriteProtected(slot_, original_);
         }
     }
 
@@ -467,18 +499,106 @@ public:
     }
 
 private:
-    void Write(void* value) {
-        DWORD protection = 0;
-        VirtualProtect(slot_, sizeof(*slot_), PAGE_READWRITE, &protection);
-        *slot_ = value;
-        VirtualProtect(slot_, sizeof(*slot_), protection, &protection);
-    }
-
     void* original_;
     void** slot_ = nullptr;
 };
 
+// Points an export somewhere else by rewriting its export table entry, as a hook can, so that GetProcAddress and
+// the imports the loader resolves from then on go there.
+class ExportPatch {
+public:
+    ExportPatch(HMODULE module, const char* name, DWORD rva) {
+        auto base = reinterpret_cast<BYTE*>(module);
+        const auto& directory = HeadersOf(module)->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_EXPORT];
+        auto exports = reinterpret_cast<IMAGE_EXPORT_DIRECTORY*>(base + directory.VirtualAddress);
+        auto names = reinterpret_cast<const DWORD*>(base + exports->AddressOfNames);
+        auto nameOrdinals = reinterpret_cast<const WORD*>(base + exports->AddressOfNameOrdinals);
+        auto functions = reinterpret_cast<DWORD*>(base + exports->AddressOfFunctions);
+        for (DWORD i = 0; i < exports->NumberOfNames; ++i) {
+            if (std::strcmp(reinterpret_cast<const char*>(base + names[i]), name) == 0) {
+                entry_ = &functions[nameOrdinals[i]];
+                original_ = *entry_;
+                WriteProtected(entry_, rva);
+                return;
+            }
+        }
+    }
+
+    ~ExportPatch() {
+        if (entry_) {
+            WriteProtected(entry_, original_);
+        }
+    }
+
+    bool IsActive() const {
+        return entry_ != nullptr;
+    }
+
+private:
+    DWORD original_ = 0;
+    DWORD* entry_ = nullptr;
+};
+
 void STDAPICALLTYPE IgnoreChangeNotify(LONG, UINT, LPCVOID, LPCVOID) {
+}
+
+struct ImportSlot {
+    std::wstring module;
+    // "#12" for an import by ordinal.
+    std::wstring name;
+    // Of its import address table entry.
+    DWORD rva;
+    UINT64 address;
+};
+
+// A loaded module's imports (not its delay-loaded ones), from the import descriptors in its memory. Each module's
+// import lookup table names the functions, and the loader wrote their addresses into its import address table.
+std::vector<ImportSlot> ImportSlotsOf(HMODULE module) {
+    std::vector<ImportSlot> slots;
+    auto base = reinterpret_cast<const BYTE*>(module);
+    const auto& imports = HeadersOf(module)->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_IMPORT];
+    for (auto dll = reinterpret_cast<const IMAGE_IMPORT_DESCRIPTOR*>(base + imports.VirtualAddress); dll->Name; ++dll) {
+        const auto rawModule = reinterpret_cast<const char*>(base + dll->Name);
+        const std::wstring moduleName(rawModule, rawModule + std::strlen(rawModule));
+        auto lookup = reinterpret_cast<const IMAGE_THUNK_DATA*>(base + dll->OriginalFirstThunk);
+        auto slot = reinterpret_cast<const IMAGE_THUNK_DATA*>(base + dll->FirstThunk);
+        for (; lookup->u1.AddressOfData; ++lookup, ++slot) {
+            std::wstring name;
+            if (IMAGE_SNAP_BY_ORDINAL(lookup->u1.Ordinal)) {
+                name = L"#" + std::to_wstring(IMAGE_ORDINAL(lookup->u1.Ordinal));
+            } else {
+                const char* rawName = reinterpret_cast<const IMAGE_IMPORT_BY_NAME*>(
+                    base + lookup->u1.AddressOfData)->Name;
+                name.assign(rawName, rawName + std::strlen(rawName));
+            }
+            slots.push_back({ moduleName, std::move(name), static_cast<DWORD>(reinterpret_cast<const BYTE*>(slot) - base),
+                slot->u1.Function });
+        }
+    }
+    return slots;
+}
+
+// The loaded module that contains the address, or nullptr.
+HMODULE ModuleAt(UINT64 address) {
+    HMODULE module = nullptr;
+    GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+        reinterpret_cast<LPCWSTR>(address), &module);
+    return module;
+}
+
+std::wstring ModuleFileNameAt(UINT64 address) {
+    HMODULE module = ModuleAt(address);
+    return module ? FileNameOf(ModulePath(module)) : std::wstring();
+}
+
+// The absolute ID list of a loaded module's item, which opening the module browses to.
+UniqueIdList AbsoluteIdOf(Fixture& f, HMODULE module) {
+    auto item = Parse(f.folder.Get(), ModulePath(module));
+    return UniqueIdList(item ? ILCombine(f.folderPidl.get(), item.get()) : nullptr);
+}
+
+UINT64 HexValue(const std::wstring& text) {
+    return wcstoull(text.c_str(), nullptr, 16);
 }
 
 std::wstring ReadString(HKEY root, const std::wstring& key, const wchar_t* name) {
@@ -1072,15 +1192,16 @@ void TestModuleFolders(Fixture& f) {
     CHECK(SUCCEEDED(folder.As(&persist)) && SUCCEEDED(persist->GetCurFolder(current.put())) &&
         SameIds(current.get(), modulePidl.get()));
 
-    // A module holds two lists, which are folders.
+    // A module holds three lists, which are folders.
     auto lists = Enumerate(folder.Get(), SHCONTF_FOLDERS);
-    CHECK(lists.size() == 2);
+    CHECK(lists.size() == 3);
     CHECK(Enumerate(folder.Get(), SHCONTF_NONFOLDERS).empty());
-    if (lists.size() != 2) {
+    if (lists.size() != 3) {
         return;
     }
     CHECK(DisplayName(folder.Get(), lists[0].get(), SHGDN_NORMAL) == L"Exports");
-    CHECK(DisplayName(folder.Get(), lists[1].get(), SHGDN_NORMAL) == L"Sections");
+    CHECK(DisplayName(folder.Get(), lists[1].get(), SHGDN_NORMAL) == L"Imports");
+    CHECK(DisplayName(folder.Get(), lists[2].get(), SHGDN_NORMAL) == L"Sections");
     SFGAOF attributes = 0;
     CHECK(SUCCEEDED(folder->GetAttributesOf(0, nullptr, &attributes)) &&
         attributes == (SFGAO_FOLDER | SFGAO_HASSUBFOLDER));
@@ -1088,19 +1209,10 @@ void TestModuleFolders(Fixture& f) {
     attributes = 0;
     CHECK(SUCCEEDED(folder->GetAttributesOf(1, &exportsItem, &attributes)) && attributes == SFGAO_FOLDER);
 
-    // Lists look and open like any folder: their menu is the system's, whose default command is Open.
+    // Lists look and open like any folder: they have a folder's icon, and their default command is Open.
     ComPtr<IExtractIconW> icon;
     CHECK(SUCCEEDED(folder->GetUIObjectOf(nullptr, 1, &exportsItem, IID_IExtractIconW, nullptr, &icon)));
-    ComPtr<IContextMenu> menu;
-    CHECK(SUCCEEDED(folder->GetUIObjectOf(nullptr, 1, &exportsItem, IID_IContextMenu, nullptr, &menu)));
-    wil::unique_hmenu popup(CreatePopupMenu());
-    constexpr UINT kFirst = 100;
-    if (menu && SUCCEEDED(menu->QueryContextMenu(popup.get(), 0, kFirst, kFirst + 50, CMF_DEFAULTONLY))) {
-        const UINT id = GetMenuDefaultItem(popup.get(), FALSE, 0);
-        wchar_t verb[64] = {};
-        CHECK(id != static_cast<UINT>(-1) && SUCCEEDED(menu->GetCommandString(id - kFirst, GCS_VERBW, nullptr,
-            reinterpret_cast<LPSTR>(verb), ARRAYSIZE(verb))) && std::wstring(verb) == L"open");
-    }
+    CHECK(DefaultVerb(folder.Get(), exportsItem) == L"open");
     auto listBrowser = Microsoft::WRL::Make<FakeBrowser>();
     UniqueIdList exportsPidl(ILCombine(modulePidl.get(), exportsItem));
     CHECK(SUCCEEDED(InvokeVerb(folder.Get(), exportsItem, "open", nullptr, listBrowser->AsSite())));
@@ -1156,14 +1268,14 @@ void TestExports(Fixture& f) {
     if (!exports) {
         return;
     }
-    const wchar_t* const kTitles[] = { L"Name", L"Ordinal", L"Address", L"Forwarded to", L"RVA" };
+    const wchar_t* const kTitles[] = { L"Name", L"Ordinal", L"Address", L"Forwarded to", L"Status", L"RVA" };
     CHECK(ColumnCount(exports.Get()) == ARRAYSIZE(kTitles));
     for (UINT column = 0; column < ARRAYSIZE(kTitles); ++column) {
         CHECK(Details(exports.Get(), nullptr, column) == kTitles[column]);
     }
 
     // The loader finds the same addresses, by name and by ordinal. Forwarded exports have none of their own; the
-    // loader resolves them to the export they forward to, in another module.
+    // loader resolves them to the export they forward to, in another module. Nothing redirects them.
     auto items = Enumerate(exports.Get());
     CHECK(items.size() > 1000);
     size_t forwarded = 0;
@@ -1175,6 +1287,7 @@ void TestExports(Fixture& f) {
         const auto ordinal = static_cast<WORD>(wcstoul(Details(exports.Get(), item.get(), L"Ordinal").c_str(),
             nullptr, 10));
         CHECK(DisplayName(exports.Get(), item.get(), SHGDN_NORMAL) == name);
+        CHECK(Details(exports.Get(), item.get(), L"Status").empty());
         if (!forwardedTo.empty()) {
             ++forwarded;
             CHECK(address.empty() && forwardedTo.find(L'.') != std::wstring::npos);
@@ -1232,6 +1345,176 @@ void TestSections(Fixture& f) {
     }
 }
 
+void TestRedirectedExports(Fixture& f) {
+    HMODULE dll = GetModuleHandleW(f.dllPath.c_str());
+    auto exports = BindTo(f.folder.Get(), Parse(f.folder.Get(), f.dllPath + L"\\Exports").get());
+    CHECK(exports);
+    if (!exports) {
+        return;
+    }
+    // Each look reads the module's memory again.
+    auto unregister = [&] { return Parse(exports.Get(), L"DllUnregisterServer"); };
+    {
+        // An export's address is in its module, unless something rewrote its export table entry.
+        const DWORD outside = HeadersOf(dll)->OptionalHeader.SizeOfImage + 0x1000;
+        ExportPatch hook(dll, "DllUnregisterServer", outside);
+        CHECK(hook.IsActive());
+        auto item = unregister();
+        CHECK(item && Details(exports.Get(), item.get(), L"Status") == L"Redirected");
+        CHECK(item && HexValue(Details(exports.Get(), item.get(), L"Address")) ==
+            reinterpret_cast<UINT64>(dll) + outside);
+    }
+    auto item = unregister();
+    CHECK(item && Details(exports.Get(), item.get(), L"Status").empty());
+}
+
+void TestImports(Fixture& f) {
+    HMODULE dll = GetModuleHandleW(f.dllPath.c_str());
+    auto imports = BindTo(f.folder.Get(), Parse(f.folder.Get(), f.dllPath + L"\\Imports").get());
+    CHECK(imports);
+    if (!imports) {
+        return;
+    }
+    const wchar_t* const kTitles[] = {
+        L"Name", L"From", L"Delay-loaded", L"Address", L"Goes to", L"Status", L"Slot RVA",
+    };
+    CHECK(ColumnCount(imports.Get()) == ARRAYSIZE(kTitles));
+    for (UINT column = 0; column < ARRAYSIZE(kTitles); ++column) {
+        CHECK(Details(imports.Get(), nullptr, column) == kTitles[column]);
+    }
+    // Sorting by the module they import from keeps each module's imports together.
+    ULONG sort = 0;
+    ULONG display = 0;
+    CHECK(SUCCEEDED(imports->GetDefaultColumn(0, &sort, &display)) && sort == Column(imports.Get(), L"From"));
+
+    // The DLL is loaded, so its imports are read from its memory, with the addresses the loader wrote there. Each
+    // goes to the module the address is in, which for a forwarded function, like kernel32's HeapAlloc, is the one
+    // it forwards to. The DLL delay-loads nothing.
+    const auto slots = ImportSlotsOf(dll);
+    const auto items = Enumerate(imports.Get());
+    CHECK(!slots.empty() && items.size() == slots.size());
+    for (const auto& item : items) {
+        const auto rva = static_cast<DWORD>(HexValue(Details(imports.Get(), item.get(), L"Slot RVA")));
+        const auto slot = std::ranges::find(slots, rva, &ImportSlot::rva);
+        CHECK(slot != slots.end());
+        if (slot == slots.end()) {
+            continue;
+        }
+        CHECK(Details(imports.Get(), item.get(), L"Name") == slot->name);
+        CHECK(EqualsIgnoreCase(Details(imports.Get(), item.get(), L"From"), slot->module));
+        CHECK(HexValue(Details(imports.Get(), item.get(), L"Address")) == slot->address);
+        CHECK(Details(imports.Get(), item.get(), L"Goes to") == ModuleFileNameAt(slot->address));
+        CHECK(Details(imports.Get(), item.get(), L"Delay-loaded").empty());
+        CHECK(Details(imports.Get(), item.get(), L"Status").empty());
+    }
+
+    // A module can import functions of the same name from several modules, so an import's parsing name includes
+    // the module, the way debuggers write it.
+    const auto changeNotify = std::ranges::find(slots, std::wstring(L"SHChangeNotify"), &ImportSlot::name);
+    CHECK(changeNotify != slots.end());
+    if (changeNotify == slots.end()) {
+        return;
+    }
+    const std::wstring parsingName = changeNotify->module + L"!SHChangeNotify";
+    auto import = Parse(imports.Get(), parsingName);
+    CHECK(import);
+    if (!import) {
+        return;
+    }
+    CHECK(DisplayName(imports.Get(), import.get(), SHGDN_NORMAL) == L"SHChangeNotify");
+    CHECK(ParsingNameOf(imports.Get(), import.get()) == parsingName);
+    CHECK(DisplayName(imports.Get(), import.get(), SHGDN_FORPARSING) ==
+        f.folderParsingName + L"\\" + f.dllPath + L"\\Imports\\" + parsingName);
+    CHECK(Parse(imports.Get(), L"shell32.dll!shchangenotify"));
+    CHECK(!Parse(imports.Get(), L"SHChangeNotify"));
+    CHECK(!Parse(imports.Get(), L"kernel32.dll!SHChangeNotify"));
+    auto nested = Parse(f.folder.Get(), f.dllPath + L"\\Imports\\" + parsingName);
+    CHECK(nested && IdCount(nested.get()) == 3);
+
+    // An import has nothing inside it. Opening it, which double-clicking does, browses to the module it goes to.
+    PCUITEMID_CHILD importItem = import.get();
+    SFGAOF attributes = 0;
+    CHECK(SUCCEEDED(imports->GetAttributesOf(1, &importItem, &attributes)) && attributes == 0);
+    CHECK(DefaultVerb(imports.Get(), importItem) == L"open");
+    auto browser = Microsoft::WRL::Make<FakeBrowser>();
+    CHECK(SUCCEEDED(InvokeVerb(imports.Get(), importItem, "open", nullptr, browser->AsSite())));
+    auto target = AbsoluteIdOf(f, ModuleAt(changeNotify->address));
+    CHECK(browser->browsed.size() == 1 && SameIds(browser->browsed[0].pidl.get(), target.get()));
+}
+
+void TestRedirectedImports(Fixture& f) {
+    HMODULE dll = GetModuleHandleW(f.dllPath.c_str());
+    auto imports = BindTo(f.folder.Get(), Parse(f.folder.Get(), f.dllPath + L"\\Imports").get());
+    CHECK(imports);
+    if (!imports) {
+        return;
+    }
+    const auto original = reinterpret_cast<UINT64>(
+        GetProcAddress(GetModuleHandleW(L"shell32.dll"), "SHChangeNotify"));
+    const auto replacement = reinterpret_cast<UINT64>(&IgnoreChangeNotify);
+    auto changeNotify = [&] { return Parse(imports.Get(), L"shell32.dll!SHChangeNotify"); };
+    {
+        // A hook rewrote the DLL's import address table entry, so its calls go to this program instead.
+        ImportPatch hook(dll, reinterpret_cast<void*>(original), reinterpret_cast<void*>(replacement));
+        CHECK(hook.IsActive());
+        auto import = changeNotify();
+        CHECK(import);
+        if (import) {
+            CHECK(Details(imports.Get(), import.get(), L"Status") == L"Redirected");
+            CHECK(HexValue(Details(imports.Get(), import.get(), L"Address")) == replacement);
+            CHECK(Details(imports.Get(), import.get(), L"Goes to") == FileNameOf(ModulePath(nullptr)));
+            // Opening it goes where its calls go.
+            auto browser = Microsoft::WRL::Make<FakeBrowser>();
+            CHECK(SUCCEEDED(InvokeVerb(imports.Get(), import.get(), "open", nullptr, browser->AsSite())));
+            auto self = AbsoluteIdOf(f, GetModuleHandleW(nullptr));
+            CHECK(browser->browsed.size() == 1 && SameIds(browser->browsed[0].pidl.get(), self.get()));
+        }
+    }
+    auto import = changeNotify();
+    CHECK(import && Details(imports.Get(), import.get(), L"Status").empty());
+    CHECK(import && HexValue(Details(imports.Get(), import.get(), L"Address")) == original);
+    CHECK(import && Details(imports.Get(), import.get(), L"Goes to") == ModuleFileNameAt(original));
+}
+
+void TestDelayLoadedImports(Fixture& f) {
+    // This program delay-loads version.dll (CMakeLists.txt): a delay-loaded import is resolved when it is first
+    // called. This one is called; the other is only referred to, so that the program imports it.
+    const std::wstring kernel32 = ModulePath(GetModuleHandleW(L"kernel32.dll"));
+    DWORD handle = 0;
+    CHECK(GetFileVersionInfoSizeW(kernel32.c_str(), &handle) > 0);
+    [[maybe_unused]] decltype(&VerQueryValueW) volatile neverCalled = &VerQueryValueW;
+
+    const std::wstring self = ModulePath(nullptr);
+    auto imports = BindTo(f.folder.Get(), Parse(f.folder.Get(), self + L"\\Imports").get());
+    CHECK(imports);
+    if (!imports) {
+        return;
+    }
+    auto called = Parse(imports.Get(), L"version.dll!GetFileVersionInfoSizeW");
+    auto notCalled = Parse(imports.Get(), L"version.dll!VerQueryValueW");
+    CHECK(called && notCalled);
+    if (!called || !notCalled) {
+        return;
+    }
+    HMODULE version = GetModuleHandleW(L"version.dll");
+    const auto address = reinterpret_cast<UINT64>(GetProcAddress(version, "GetFileVersionInfoSizeW"));
+    CHECK(Details(imports.Get(), called.get(), L"Delay-loaded") == L"Yes");
+    CHECK(HexValue(Details(imports.Get(), called.get(), L"Address")) == address);
+    CHECK(Details(imports.Get(), called.get(), L"Goes to") == ModuleFileNameAt(address));
+    CHECK(Details(imports.Get(), called.get(), L"Status").empty());
+
+    // Until then, its import address table entry points to code in this program that resolves it.
+    CHECK(Details(imports.Get(), notCalled.get(), L"Delay-loaded") == L"Yes");
+    CHECK(Details(imports.Get(), notCalled.get(), L"Status") == L"Not resolved yet");
+    CHECK(ModuleAt(HexValue(Details(imports.Get(), notCalled.get(), L"Address"))) == GetModuleHandleW(nullptr));
+    CHECK(Details(imports.Get(), notCalled.get(), L"Goes to") == FileNameOf(self));
+    // Opening it opens the module it imports from, which is loaded: the extension imports it too.
+    auto browser = Microsoft::WRL::Make<FakeBrowser>();
+    CHECK(SUCCEEDED(InvokeVerb(imports.Get(), notCalled.get(), "open", nullptr, browser->AsSite())));
+    auto target = AbsoluteIdOf(f, version);
+    CHECK(browser->browsed.size() == 1 && SameIds(browser->browsed[0].pidl.get(), target.get()));
+}
+
 void TestNestedItems(Fixture& f) {
     const std::wstring kernel32 = ModulePath(GetModuleHandleW(L"kernel32.dll"));
     auto module = Parse(f.folder.Get(), kernel32);
@@ -1247,7 +1530,7 @@ void TestNestedItems(Fixture& f) {
     // Names match ignoring case, like file names. What isn't there, isn't found.
     auto lowerCase = Parse(f.folder.Get(), kernel32 + L"\\exports\\createfilew");
     CHECK(lowerCase && f.folder->CompareIDs(SHCIDS_ALLFIELDS, lowerCase.get(), createFile.get()) == S_OK);
-    CHECK(!Parse(f.folder.Get(), kernel32 + L"\\Imports"));
+    CHECK(!Parse(f.folder.Get(), kernel32 + L"\\Resources"));
     CHECK(!Parse(f.folder.Get(), kernel32 + L"\\Exports\\NoSuchFunction"));
     CHECK(!Parse(f.folder.Get(), kernel32 + L"\\Exports\\CreateFileW\\More"));
     CHECK(!Parse(f.folder.Get(), kernel32 + L"\\"));
@@ -1299,30 +1582,39 @@ void TestMalformedEntriesAreRejected(Fixture& f) {
     using ModuleContents::Kind;
     constexpr DWORD kSignature = Pidl::kEntrySignature;
     constexpr WORD kVersion = Pidl::kEntryVersion;
-    // The name, then what the export forwards to. Zero-padded, so the cases below can copy more than the strings.
-    const wchar_t strings[32] = L"Name\0NTDLL.Name";
-    const size_t stringBytes = sizeof(L"Name\0NTDLL.Name");
+    // The name, what the export forwards to, and two empty strings, which imports use. Zero-padded, so the cases
+    // below can copy more than the strings.
+    const wchar_t strings[32] = L"Name\0NTDLL.Name\0\0";
+    const size_t stringBytes = sizeof(L"Name\0NTDLL.Name\0\0");
     const size_t nameBytes = sizeof(L"Name");
 
     auto valid = MakeRawEntry(kSignature, kVersion, Kind::Export, 0, strings, stringBytes);
     CHECK(DisplayName(exports.Get(), AsItem(valid), SHGDN_NORMAL) == L"Name");
     CHECK(Details(exports.Get(), AsItem(valid), L"Forwarded to") == L"NTDLL.Name");
     // An export with only an ordinal has an empty name.
-    const wchar_t emptyStrings[2] = {};
+    const wchar_t emptyStrings[4] = {};
     auto unnamed = MakeRawEntry(kSignature, kVersion, Kind::Export, 0, emptyStrings, sizeof(emptyStrings));
     CHECK(DisplayName(exports.Get(), AsItem(unnamed), SHGDN_NORMAL) == L"#7");
 
+    auto withField = [&](size_t offset, WORD value) {
+        auto bytes = MakeRawEntry(kSignature, kVersion, Kind::Export, 0, strings, stringBytes);
+        SetField(bytes, offset, value);
+        return bytes;
+    };
     const std::vector<BYTE> malformedExports[] = {
         MakeRawEntry(0x12345678, kVersion, Kind::Export, 0, strings, stringBytes),
         MakeRawEntry(kSignature, kVersion + 1, Kind::Export, 0, strings, stringBytes),
         MakeRawEntry(kSignature, kVersion, static_cast<Kind>(0), 0, strings, stringBytes),
-        MakeRawEntry(kSignature, kVersion, static_cast<Kind>(4), 0, strings, stringBytes),
+        MakeRawEntry(kSignature, kVersion, static_cast<Kind>(5), 0, strings, stringBytes),
         MakeRawEntry(kSignature, kVersion, Kind::Section, 0, strings, stringBytes),      // not in this list
+        MakeRawEntry(kSignature, kVersion, Kind::Import, 0, strings, stringBytes),       // not in this list
         MakeRawEntry(kSignature, kVersion, Kind::Export, 0, strings, stringBytes - 2),   // no last terminator
         MakeRawEntry(kSignature, kVersion, Kind::Export, 0, strings, nameBytes),         // one string
         MakeRawEntry(kSignature, kVersion, Kind::Export, 0, strings, stringBytes + 1),   // odd length
-        MakeRawEntry(kSignature, kVersion, Kind::Export, 0, strings, stringBytes + 2),   // a third string
+        MakeRawEntry(kSignature, kVersion, Kind::Export, 0, strings, stringBytes + 2),   // a fifth string
         MakeRawEntry(kSignature, kVersion, Kind::Export, 0, strings, 0),                 // no strings
+        withField(offsetof(Pidl::EntryData, status), 5),                                 // no such status
+        withField(offsetof(Pidl::EntryData, delayLoaded), 2),                            // neither true nor false
         MakeRawItem(Pidl::kSignature, Pidl::kVersion, strings, nameBytes),               // a module
     };
     for (const auto& bytes : malformedExports) {
@@ -1336,10 +1628,10 @@ void TestMalformedEntriesAreRejected(Fixture& f) {
     }
 
     // Lists are known by number.
-    const wchar_t listName[] = L"Exports\0";
+    const wchar_t listName[] = L"Exports\0\0\0";
     auto list = MakeRawEntry(kSignature, kVersion, Kind::List, 1, listName, sizeof(listName));
     CHECK(DisplayName(module.Get(), AsItem(list), SHGDN_NORMAL) == L"Exports");
-    for (WORD number : { WORD{ 0 }, WORD{ 3 } }) {
+    for (WORD number : { WORD{ 0 }, WORD{ 4 } }) {
         auto unknown = MakeRawEntry(kSignature, kVersion, Kind::List, number, listName, sizeof(listName));
         STRRET name = {};
         ComPtr<IShellFolder> folder;
@@ -1463,8 +1755,16 @@ void TestUnloadedModules(Fixture& f) {
     auto parsed = Parse(f.folder.Get(), parsingName);
     CHECK(parsed && f.folder->CompareIDs(SHCIDS_ALLFIELDS, parsed.get(), unloaded) == S_OK);
     CHECK(!Parse(f.folder.Get(), path));
-    // Its file is still there to open.
+    // Its file is still there to open. Without the module's memory, its imports have only names.
     CHECK(Parse(f.folder.Get(), parsingName + L"\\Sections"));
+    auto unloadedImports = BindTo(f.folder.Get(), Parse(f.folder.Get(), parsingName + L"\\Imports").get());
+    const auto imports = unloadedImports ? Enumerate(unloadedImports.Get()) : std::vector<UniqueIdList>();
+    CHECK(!imports.empty() && std::ranges::all_of(imports, [&](const UniqueIdList& import) {
+        return !Details(unloadedImports.Get(), import.get(), L"Name").empty() &&
+            Details(unloadedImports.Get(), import.get(), L"Address").empty() &&
+            Details(unloadedImports.Get(), import.get(), L"Goes to").empty() &&
+            Details(unloadedImports.Get(), import.get(), L"Status").empty();
+    }));
 
     // Loaded again, right away and likely at the same address, the module is another item.
     module = LoadLibraryW(path.c_str());
@@ -1681,6 +1981,10 @@ constexpr Test kTests[] = {
     { "ContextMenu", TestContextMenu },
     { "ModuleFolders", TestModuleFolders },
     { "Exports", TestExports },
+    { "RedirectedExports", TestRedirectedExports },
+    { "Imports", TestImports },
+    { "RedirectedImports", TestRedirectedImports },
+    { "DelayLoadedImports", TestDelayLoadedImports },
     { "Sections", TestSections },
     { "NestedItems", TestNestedItems },
     { "MalformedEntriesAreRejected", TestMalformedEntriesAreRejected },

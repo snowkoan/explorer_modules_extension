@@ -1,4 +1,4 @@
-#include "ListContextMenu.h"
+#include "OpenContextMenu.h"
 #include "FolderHelpers.h"
 
 #include <shellapi.h>
@@ -10,7 +10,6 @@ namespace {
 constexpr UINT kCmdOpen = 0;
 constexpr char kVerbA[] = "open";
 constexpr wchar_t kVerbW[] = L"open";
-constexpr wchar_t kHelp[] = L"Opens the list.";
 
 // Menu offsets and verbs both identify a command. Callers that set CMIC_MASK_UNICODE pass verbs in lpVerbW.
 bool IsOpenCommand(const CMINVOKECOMMANDINFO* info) {
@@ -26,10 +25,11 @@ bool IsOpenCommand(const CMINVOKECOMMANDINFO* info) {
 }
 } // namespace
 
-ListContextMenu::ListContextMenu(std::vector<Pidl::UniqueAbsolute> lists) : lists_(std::move(lists)) {
+OpenContextMenu::OpenContextMenu(std::vector<Pidl::UniqueAbsolute> folders, const wchar_t* help)
+    : folders_(std::move(folders)), help_(help) {
 }
 
-IFACEMETHODIMP ListContextMenu::QueryContextMenu(HMENU menu, UINT index, UINT idCmdFirst, UINT idCmdLast,
+IFACEMETHODIMP OpenContextMenu::QueryContextMenu(HMENU menu, UINT index, UINT idCmdFirst, UINT idCmdLast,
     UINT flags) {
     if (!menu) {
         return E_INVALIDARG;
@@ -37,7 +37,8 @@ IFACEMETHODIMP ListContextMenu::QueryContextMenu(HMENU menu, UINT index, UINT id
     if (idCmdFirst + kCmdOpen > idCmdLast) {
         return E_FAIL; // Not enough IDs
     }
-    if (!InsertMenuW(menu, index, MF_BYPOSITION | MF_STRING, idCmdFirst + kCmdOpen, L"&Open")) {
+    const UINT state = folders_.empty() ? MF_GRAYED : MF_ENABLED;
+    if (!InsertMenuW(menu, index, MF_BYPOSITION | MF_STRING | state, idCmdFirst + kCmdOpen, L"&Open")) {
         return HRESULT_FROM_WIN32(GetLastError());
     }
     if (!(flags & CMF_NODEFAULT)) {
@@ -47,14 +48,14 @@ IFACEMETHODIMP ListContextMenu::QueryContextMenu(HMENU menu, UINT index, UINT id
     return MAKE_HRESULT(SEVERITY_SUCCESS, 0, kCmdOpen + 1);
 }
 
-IFACEMETHODIMP ListContextMenu::InvokeCommand(LPCMINVOKECOMMANDINFO info) {
+IFACEMETHODIMP OpenContextMenu::InvokeCommand(LPCMINVOKECOMMANDINFO info) {
     if (!info) {
         return E_POINTER;
     }
-    return IsOpenCommand(info) ? FolderHelpers::OpenFolders(site_.Get(), lists_) : E_FAIL;
+    return IsOpenCommand(info) ? FolderHelpers::OpenFolders(site_.Get(), folders_) : E_FAIL;
 }
 
-IFACEMETHODIMP ListContextMenu::GetCommandString(UINT_PTR idCmd, UINT type, UINT*, LPSTR name, UINT cchMax) {
+IFACEMETHODIMP OpenContextMenu::GetCommandString(UINT_PTR idCmd, UINT type, UINT*, LPSTR name, UINT cchMax) {
     if (type == GCS_VALIDATEA || type == GCS_VALIDATEW) {
         return idCmd == kCmdOpen ? S_OK : S_FALSE;
     }
@@ -70,20 +71,20 @@ IFACEMETHODIMP ListContextMenu::GetCommandString(UINT_PTR idCmd, UINT type, UINT
     case GCS_VERBW:
         return StringCchCopyW(reinterpret_cast<LPWSTR>(name), cchMax, kVerbW);
     case GCS_HELPTEXTA:
-        return WideCharToMultiByte(CP_ACP, 0, kHelp, -1, name, static_cast<int>(cchMax), nullptr, nullptr)
+        return WideCharToMultiByte(CP_ACP, 0, help_, -1, name, static_cast<int>(cchMax), nullptr, nullptr)
             ? S_OK : HRESULT_FROM_WIN32(GetLastError());
     case GCS_HELPTEXTW:
-        return StringCchCopyW(reinterpret_cast<LPWSTR>(name), cchMax, kHelp);
+        return StringCchCopyW(reinterpret_cast<LPWSTR>(name), cchMax, help_);
     }
     return E_NOTIMPL;
 }
 
-IFACEMETHODIMP ListContextMenu::SetSite(IUnknown* site) {
+IFACEMETHODIMP OpenContextMenu::SetSite(IUnknown* site) {
     site_ = site;
     return S_OK;
 }
 
-IFACEMETHODIMP ListContextMenu::GetSite(REFIID riid, void** ppv) {
+IFACEMETHODIMP OpenContextMenu::GetSite(REFIID riid, void** ppv) {
     if (!ppv) {
         return E_POINTER;
     }

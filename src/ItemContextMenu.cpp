@@ -35,7 +35,7 @@ struct CommandDef {
 
 // Indexed by Command. The view runs "copy" for Ctrl+C.
 constexpr CommandDef kCommands[kCmdCount] = {
-    { "open", L"open", L"&Open", L"Opens the module, to show its exports and sections." },
+    { "open", L"open", L"&Open", L"Opens the module, to show its exports, imports, and sections." },
     { "openlocation", L"openlocation", L"Open file &location", L"Opens the folder that contains the module and selects it." },
     { "copy", L"copy", L"&Copy", L"Copies the module file, to paste it somewhere else." },
     { "copypath", L"copypath", L"Copy &path", L"Copies the full path of the module to the clipboard." },

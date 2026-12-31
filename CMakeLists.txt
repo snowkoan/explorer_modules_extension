@@ -16,8 +16,8 @@ add_library(ExplorerModulesNamespace SHARED
     src/FolderHelpers.cpp
     src/FolderViewCallback.cpp
     src/IidNames.cpp
+    src/ImportCheck.cpp
     src/ItemContextMenu.cpp
-    src/ListContextMenu.cpp
     src/Loader.cpp
     src/Log.cpp
     src/ModuleContents.cpp
@@ -26,6 +26,7 @@ add_library(ExplorerModulesNamespace SHARED
     src/ModuleHelpers.cpp
     src/ModuleHistory.cpp
     src/ModuleIcon.cpp
+    src/OpenContextMenu.cpp
     src/Pidl.cpp
     src/Signature.cpp
     resources/namespace.rc
@@ -40,8 +41,9 @@ if (NOT EXISTS ${WIL_INCLUDE_DIR}/wil/resource.h)
 endif()
 target_include_directories(ExplorerModulesNamespace SYSTEM PRIVATE ${WIL_INCLUDE_DIR})
 
-# LIEF reads the module files, for the Exports and Sections folders inside each module. Build only its PE support,
-# which needs its COFF support, as a static library. SYSTEM keeps its headers' warnings out of our /W4 /WX build.
+# LIEF reads modules, from their files or their memory, for the Exports, Imports, and Sections folders inside each
+# module. Build only its PE support, which needs its COFF support, as a static library. SYSTEM keeps its headers'
+# warnings out of our /W4 /WX build.
 if (NOT EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/external/lief/CMakeLists.txt)
     message(FATAL_ERROR "LIEF submodule is missing. Run: git submodule update --init")
 endif()
@@ -103,6 +105,8 @@ target_compile_definitions(ExplorerModulesTests PRIVATE UNICODE _UNICODE WIN32_L
 if (MSVC)
     target_compile_options(ExplorerModulesTests PRIVATE /W4 /WX /sdl)
 endif()
-target_link_libraries(ExplorerModulesTests PRIVATE Shlwapi Ole32 Propsys Shell32)
+target_link_libraries(ExplorerModulesTests PRIVATE Shlwapi Ole32 Propsys Shell32 Version delayimp)
+# For the tests of delay-loaded imports, which look at this program's own.
+target_link_options(ExplorerModulesTests PRIVATE /DELAYLOAD:version.dll)
 add_dependencies(ExplorerModulesTests ExplorerModulesNamespace)
 add_test(NAME ExplorerModulesTests COMMAND ExplorerModulesTests $<TARGET_FILE:ExplorerModulesNamespace>)

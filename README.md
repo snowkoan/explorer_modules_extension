@@ -5,7 +5,7 @@
 ![Build](https://img.shields.io/badge/Build-CMake-064F8C?logo=cmake&logoColor=white)
 ![License](https://img.shields.io/badge/License-MIT-green)
 
-A folder in Windows Explorer that shows the modules (DLLs and EXEs) loaded into Explorer itself: when and why each one loaded, who loaded it, who signed it, and what keeps it loaded. Open a module to see the functions it exports and the sections it is made of. You can also drag and drop a DLL onto the folder to load it into Explorer, or unload one.
+A folder in Windows Explorer that shows the modules (DLLs and EXEs) loaded into Explorer itself: when and why each one loaded, who loaded it, who signed it, and what keeps it loaded. Open a module to see the functions it exports and imports, whether anything hooked them, and the sections it is made of. You can also drag and drop a DLL onto the folder to load it into Explorer, or unload one.
 
 I wanted to better understand how Explorer namespace extensions work, so I came up with this project. It was written almost exclusively by GitHub Copilot, using a mix of Codex 5.2 and Gemini 3.
 
@@ -39,12 +39,26 @@ The folder shows the modules of whichever program displays it. That is usually E
 
 ### Inside a module
 
-Each module is a folder too. Double-click it, or expand it in the navigation pane, to find two lists, read from the module's file:
+Each module is a folder too. Double-click it, or expand it in the navigation pane, to find three lists:
 
 - **Exports**: the functions (and data) the module offers to other modules, with each one's **Ordinal**, the number it can also be imported by, and its **Address** in memory. Some exports are only forwarded to a function of another module, shown in **Forwarded to**; the loader hands out that function instead.
+- **Imports**: the functions the module uses from other modules, one row per function, sorted by the module it imports it **From**, so each module's imports are together. **Address** is where calls to the function actually go, and **Goes to** is the module that address is in. That isn't always the module it imports from: Windows forwards many functions to other modules, such as kernel32's `HeapAlloc` to ntdll. **Delay-loaded** imports are looked up the first time they are called rather than when the module loads. Double-click an import to open the module it goes to, and from there that module's imports, to follow how modules depend on each other.
 - **Sections**: the parts the module is made of, such as `.text` for its code and `.data` for its variables, with each one's **Address**, **Size**, and **Access**: whether the module's code may read, write, or execute it.
 
-The addresses are where the module is loaded, or was, for modules that unloaded. You can add each item's **RVA**, its address relative to the start of the module, as a column.
+The addresses are where the module is loaded, or was, for modules that unloaded. You can add each item's **RVA**, its address relative to the start of the module, as a column; for imports, **Slot RVA** is where the module keeps the function's address.
+
+#### Spotting hooks
+
+For a module that is loaded, the lists are read from its memory rather than its file, so they show what changed after it loaded. Security products, debugging tools, and Windows' own compatibility fixes often change what a module does by rewriting the tables its calls go through. The **Status** column of Exports and Imports shows what the extension found:
+
+| Status | Meaning |
+|---|---|
+| (empty) | It goes where it should. Also empty for modules that unloaded, whose files say nothing about where calls go. |
+| **Redirected** | It goes somewhere other than the function it names: something rewrote its table entry. For an import, **Goes to** shows the module that calls end up in, or nothing if the memory belongs to no module, which is where hooking code often lives. |
+| **Not resolved yet** | A delay-loaded import that hasn't been called yet. Until then, it goes to code in the module itself that looks the function up. |
+| **Module not loaded** | The module it imports from isn't loaded, so there is nothing to compare with. This is usually a delay-loaded import whose module failed to load. |
+
+This finds hooks that rewrite tables, not the ones that rewrite the code of the function itself. The lists show the module as it was when you opened them; press F5 to read it again.
 
 ## 🖱️ What you can do
 
@@ -113,9 +127,11 @@ Most of what the folder shows comes from the Windows module loader:
 
 From the moment Explorer first uses the folder, the loader calls into the extension for every module that loads or unloads, so the extension keeps itself loaded until Explorer exits.
 
-When you open a module, Explorer asks the folder for the module's own folder, and the extension creates one that reads the module's file. Modules are Portable Executable (PE) files, a format with a long tail of variations, so rather than parse it itself, the extension uses [LIEF](https://lief.re), a library for reading executable files. It reads the file from disk, not the module in memory, so the lists show what the file says, which is also there for modules that unloaded.
+When you open a module, Explorer asks the folder for the module's own folder, and the extension creates one that reads the module. Modules are Portable Executable (PE) files, a format with a long tail of variations, so rather than parse it itself, the extension uses [LIEF](https://lief.re), a library for reading executable files. For a module that is loaded, the extension copies its memory with `ReadProcessMemory`, again so that a module unloading meanwhile can't crash it, and LIEF reads the copy, which holds the addresses the loader filled in. For a module that unloaded, LIEF reads its file.
 
-The code is C++23, with [WRL](https://learn.microsoft.com/cpp/cppcx/wrl/windows-runtime-library-template-library-wrl) for COM, [WIL](https://github.com/microsoft/wil) for resource handling and error reporting, and LIEF for reading module files. [AGENTS.md](AGENTS.md) describes how the code is organized and its conventions.
+To check an import, the extension asks `GetProcAddress` for the function it names, from the module it names. `GetProcAddress` follows forwarded functions and API sets (names such as `api-ms-win-core-synch-l1-2-0.dll`, which the loader maps to the module that implements them) the way the loader does, so it finds the same address unless something changed the import's table entry since. An export is redirected if its table entry points outside its module.
+
+The code is C++23, with [WRL](https://learn.microsoft.com/cpp/cppcx/wrl/windows-runtime-library-template-library-wrl) for COM, [WIL](https://github.com/microsoft/wil) for resource handling and error reporting, and LIEF for reading modules. [AGENTS.md](AGENTS.md) describes how the code is organized and its conventions.
 
 ## 🤝 Contributing
 

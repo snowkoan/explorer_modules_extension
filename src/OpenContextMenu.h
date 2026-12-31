@@ -7,14 +7,16 @@
 #include <wrl.h>
 #include <vector>
 
-// The context menu of the Exports and Sections lists in a module's folder. Its one command, Open, browses to the
-// selected lists, like the Open command of modules (ItemContextMenu). The view sets its site before running it.
-class ListContextMenu final
+// A context menu whose one command, Open, browses to folders, like the Open command of modules (ItemContextMenu).
+// The lists in a module's folder open themselves, and imports open the module they go to. The view sets its site
+// before running it.
+class OpenContextMenu final
     : public Microsoft::WRL::RuntimeClass<Microsoft::WRL::RuntimeClassFlags<Microsoft::WRL::ClassicCom>, IContextMenu,
         IObjectWithSite> {
 public:
-    // lists are the absolute ID lists of the selected lists.
-    explicit ListContextMenu(std::vector<Pidl::UniqueAbsolute> lists);
+    // folders are the absolute ID lists of the folders to open; with none, Open is disabled. help describes what
+    // Open does, and must outlive the menu.
+    OpenContextMenu(std::vector<Pidl::UniqueAbsolute> folders, const wchar_t* help);
 
     // IContextMenu
     IFACEMETHODIMP QueryContextMenu(HMENU menu, UINT index, UINT idCmdFirst, UINT idCmdLast, UINT flags) override;
@@ -26,6 +28,7 @@ public:
     IFACEMETHODIMP GetSite(REFIID riid, void** ppv) override;
 
 private:
-    std::vector<Pidl::UniqueAbsolute> lists_;
+    std::vector<Pidl::UniqueAbsolute> folders_;
+    const wchar_t* help_;
     Microsoft::WRL::ComPtr<IUnknown> site_;
 };

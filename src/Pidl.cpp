@@ -1,6 +1,8 @@
 #include "Pidl.h"
 #include "Log.h"
 
+#include <algorithm>
+#include <array>
 #include <cstring>
 
 namespace Pidl {
@@ -33,18 +35,51 @@ BYTE* BytesOf(PITEMID_CHILD pidl) {
     return reinterpret_cast<BYTE*>(pidl);
 }
 
-bool IsValidEntryKind(const EntryData& data) {
+bool IsValidEntry(const EntryData& data) {
     using ModuleContents::Kind;
-    using ModuleContents::List;
+    using ModuleContents::Status;
+    if (data.status > static_cast<WORD>(Status::Redirected) || data.delayLoaded > 1) {
+        return false;
+    }
     switch (static_cast<Kind>(data.kind)) {
     case Kind::List:
-        return data.list == static_cast<WORD>(List::Exports) || data.list == static_cast<WORD>(List::Sections);
+        return std::ranges::any_of(ModuleContents::kLists,
+            [&](ModuleContents::List list) { return data.list == static_cast<WORD>(list); });
     case Kind::Export:
     case Kind::Section:
+    case Kind::Import:
         return true;
     default:
         return false;
     }
+}
+
+// An entry's strings, in the order they are stored.
+constexpr size_t kEntryStringCount = 4;
+
+// Splits the strings stored after an entry's header. nullopt unless there are exactly kEntryStringCount, each
+// NUL-terminated within the ID, so that reading them stays inside.
+std::optional<std::array<std::wstring, kEntryStringCount>> SplitEntryStrings(PCUIDLIST_RELATIVE pidl) {
+    const size_t stringBytes = pidl->mkid.cb - kEntryHeaderSize;
+    if (stringBytes % sizeof(wchar_t) != 0) {
+        return std::nullopt;
+    }
+    std::wstring strings(stringBytes / sizeof(wchar_t), L'\0');
+    memcpy(strings.data(), reinterpret_cast<const BYTE*>(pidl) + kEntryHeaderSize, stringBytes);
+    std::array<std::wstring, kEntryStringCount> split;
+    size_t start = 0;
+    for (auto& string : split) {
+        const size_t end = strings.find(L'\0', start);
+        if (end == std::wstring::npos) {
+            return std::nullopt;
+        }
+        string = strings.substr(start, end - start);
+        start = end + 1;
+    }
+    if (start != strings.size()) {
+        return std::nullopt;
+    }
+    return split;
 }
 } // namespace
 
@@ -111,9 +146,12 @@ UINT64 GetUnloadTime(PCUIDLIST_RELATIVE pidl) {
 }
 
 UniqueChild CreateEntry(const ModuleContents::Entry& entry) {
-    const size_t nameBytes = (entry.name.size() + 1) * sizeof(wchar_t);
-    const size_t forwardedToBytes = (entry.forwardedTo.size() + 1) * sizeof(wchar_t);
-    const size_t idSize = kEntryHeaderSize + nameBytes + forwardedToBytes;
+    const std::wstring* const strings[kEntryStringCount] = { &entry.name, &entry.forwardedTo, &entry.module,
+        &entry.target };
+    size_t idSize = kEntryHeaderSize;
+    for (const std::wstring* string : strings) {
+        idSize += (string->size() + 1) * sizeof(wchar_t);
+    }
     if (idSize > USHRT_MAX) {
         Log::Write(Log::Level::Error, L"Name too long for an item ID: %s", entry.name.c_str());
         return {};
@@ -123,33 +161,30 @@ UniqueChild CreateEntry(const ModuleContents::Entry& entry) {
         return {};
     }
     const EntryData data = { kEntrySignature, kEntryVersion, static_cast<WORD>(entry.kind),
-        static_cast<WORD>(entry.list), entry.ordinal, entry.rva, entry.size, entry.characteristics };
+        static_cast<WORD>(entry.list), entry.ordinal, entry.rva, entry.size, entry.characteristics, entry.address,
+        static_cast<WORD>(entry.status), static_cast<WORD>(entry.delayLoaded) };
     BYTE* bytes = BytesOf(pidl.get());
     memcpy(bytes + sizeof(USHORT), &data, sizeof(data));
-    memcpy(bytes + kEntryHeaderSize, entry.name.c_str(), nameBytes);
-    memcpy(bytes + kEntryHeaderSize + nameBytes, entry.forwardedTo.c_str(), forwardedToBytes);
+    size_t offset = kEntryHeaderSize;
+    for (const std::wstring* string : strings) {
+        const size_t stringBytes = (string->size() + 1) * sizeof(wchar_t);
+        memcpy(bytes + offset, string->c_str(), stringBytes);
+        offset += stringBytes;
+    }
     return pidl;
 }
 
 std::optional<ModuleContents::Entry> GetEntry(PCUIDLIST_RELATIVE pidl) {
-    if (!pidl || pidl->mkid.cb < kEntryHeaderSize + 2 * sizeof(wchar_t)) {
+    if (!pidl || pidl->mkid.cb < kEntryHeaderSize) {
         return std::nullopt;
     }
     EntryData data;
     memcpy(&data, reinterpret_cast<const BYTE*>(pidl) + sizeof(USHORT), sizeof(data));
-    if (data.signature != kEntrySignature || data.version != kEntryVersion || !IsValidEntryKind(data)) {
+    if (data.signature != kEntrySignature || data.version != kEntryVersion || !IsValidEntry(data)) {
         return std::nullopt;
     }
-    // Both strings must end within the ID, so that reading them stays inside.
-    const size_t stringBytes = pidl->mkid.cb - kEntryHeaderSize;
-    if (stringBytes % sizeof(wchar_t) != 0) {
-        return std::nullopt;
-    }
-    std::wstring strings(stringBytes / sizeof(wchar_t), L'\0');
-    memcpy(strings.data(), reinterpret_cast<const BYTE*>(pidl) + kEntryHeaderSize, stringBytes);
-    const size_t nameEnd = strings.find(L'\0');
-    if (nameEnd == std::wstring::npos || nameEnd + 1 >= strings.size() ||
-        strings.find(L'\0', nameEnd + 1) != strings.size() - 1) {
+    auto strings = SplitEntryStrings(pidl);
+    if (!strings) {
         return std::nullopt;
     }
 
@@ -160,8 +195,13 @@ std::optional<ModuleContents::Entry> GetEntry(PCUIDLIST_RELATIVE pidl) {
     entry.rva = data.rva;
     entry.size = data.size;
     entry.characteristics = data.characteristics;
-    entry.name = strings.substr(0, nameEnd);
-    entry.forwardedTo = strings.substr(nameEnd + 1, strings.size() - nameEnd - 2);
+    entry.address = data.address;
+    entry.status = static_cast<ModuleContents::Status>(data.status);
+    entry.delayLoaded = data.delayLoaded != 0;
+    entry.name = std::move((*strings)[0]);
+    entry.forwardedTo = std::move((*strings)[1]);
+    entry.module = std::move((*strings)[2]);
+    entry.target = std::move((*strings)[3]);
     return entry;
 }
 } // namespace Pidl

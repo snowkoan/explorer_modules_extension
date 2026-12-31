@@ -10,8 +10,9 @@
 #include <string>
 #include <vector>
 
-// A folder inside a module: the module's own folder, which holds the Exports and Sections lists, or one of those
-// lists. The lists are read from the module's file (ModuleContents.h), so a module that unloaded shows them too.
+// A folder inside a module: the module's own folder, which holds the Exports, Imports, and Sections lists, or one of
+// those lists. The lists of a loaded module are read from its memory, and those of a module that unloaded from its
+// file (ModuleContents.h).
 //
 // Opening a module in the Explorer Modules folder creates its folder (ModuleFolder::BindToObject), and opening a
 // list creates the list's folder the same way. They are never created from the registry, so the CLSID is only
@@ -22,10 +23,10 @@ class __declspec(uuid("17EDCFAC-1E29-44F2-A9B5-58A37CC99E0A")) ModuleContentsFol
         Microsoft::WRL::ChainInterfaces<IPersistFolder2, IPersistFolder, IPersist>> {
 public:
     // pidl is the folder's absolute ID list, and parsingName its full parsing name, which those of its items extend.
-    // modulePath and baseAddress are the module's file and where it is or was loaded. list is the list the folder
-    // shows, or nullopt for the module's own folder.
+    // modulePath and baseAddress are the module's file and where it is or was loaded, and loaded whether it still
+    // is. list is the list the folder shows, or nullopt for the module's own folder.
     HRESULT RuntimeClassInitialize(PCIDLIST_ABSOLUTE pidl, std::wstring parsingName, std::wstring modulePath,
-        void* baseAddress, std::optional<ModuleContents::List> list);
+        void* baseAddress, bool loaded, std::optional<ModuleContents::List> list);
 
     // IPersist
     IFACEMETHODIMP GetClassID(CLSID* classId) override;
@@ -62,12 +63,15 @@ private:
     // The item of this folder that the first ID of pidl is, or nullopt if it isn't one.
     std::optional<ModuleContents::Entry> EntryOf(PCUIDLIST_RELATIVE pidl) const;
     bool AreItems(UINT cidl, PCUITEMID_CHILD_ARRAY apidl) const;
-    // This folder's items. nullopt if they can't be read from the module's file.
+    // This folder's items. nullopt if they can't be read from the module.
     std::optional<std::vector<ModuleContents::Entry>> ReadEntries() const;
+    // The absolute ID lists of the modules that these imports open, each once.
+    std::vector<Pidl::UniqueAbsolute> ImportedModules(UINT cidl, PCUITEMID_CHILD_ARRAY apidl) const;
 
     Pidl::UniqueAbsolute pidl_;
     std::wstring parsingName_;
     std::wstring modulePath_;
     void* baseAddress_ = nullptr;
+    bool loaded_ = false;
     std::optional<ModuleContents::List> list_;
 };

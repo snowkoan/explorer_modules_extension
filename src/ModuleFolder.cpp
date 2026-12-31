@@ -450,14 +450,15 @@ IFACEMETHODIMP ModuleFolder::BindToObject(PCUIDLIST_RELATIVE pidl, IBindCtx* bin
         Log::Write(Log::Level::Warn, L"BindToObject called without root PIDL");
         return E_UNEXPECTED;
     }
-    // A module opens to the lists of what its file contains. pidl can go on into them.
+    // A module opens to the lists of what it contains. pidl can go on into them.
     Pidl::UniqueChild item(ILCloneFirst(pidl));
     RETURN_IF_NULL_ALLOC(item);
     Pidl::UniqueAbsolute modulePidl(ILCombine(rootPidl_.get(), item.get()));
     RETURN_IF_NULL_ALLOC(modulePidl);
     ComPtr<IShellFolder> module;
     RETURN_IF_FAILED(Microsoft::WRL::MakeAndInitialize<ModuleContentsFolder>(&module, modulePidl.get(),
-        FullParsingNameOf(item.get()), Pidl::GetPath(pidl), Pidl::GetBaseAddress(pidl), std::nullopt));
+        FullParsingNameOf(item.get()), Pidl::GetPath(pidl), Pidl::GetBaseAddress(pidl),
+        Pidl::GetUnloadTime(pidl) == 0, std::nullopt));
     PCUIDLIST_RELATIVE rest = ILNext(pidl);
     return ILIsEmpty(rest) ? module.CopyTo(riid, ppv) : module->BindToObject(rest, bindCtx, riid, ppv);
 } CATCH_RETURN();
@@ -506,7 +507,7 @@ IFACEMETHODIMP ModuleFolder::CompareIDs(LPARAM lParam, PCUIDLIST_RELATIVE pidl1,
             result = CompareLoads(pidl1, pidl2);
         }
     }
-    // The same module: compare what the IDs go on to inside it, such as its Exports and Sections lists.
+    // The same module: compare what the IDs go on to inside it, such as its lists.
     return result != 0 ? CompareResult(result) : CompareRest(this, lParam, pidl1, pidl2);
 } CATCH_RETURN();
 

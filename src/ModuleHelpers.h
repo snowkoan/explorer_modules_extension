@@ -25,6 +25,10 @@ std::vector<ModuleInfo> GetLoadedModules();
 // The loaded module with this full path, or nullopt if there is none or the path is relative.
 std::optional<ModuleInfo> FindLoadedModule(const std::wstring& path);
 
+// The loaded module that a DLL name in an import table names, such as "KERNEL32.dll", or an API set, which names the
+// module that implements it. nullopt if there is none.
+std::optional<ModuleInfo> FindLoadedModuleNamed(const std::wstring& name);
+
 // What the module's file says about it.
 struct ImageInfo {
     std::wstring companyName;

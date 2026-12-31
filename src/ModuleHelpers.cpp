@@ -322,4 +322,9 @@ std::optional<ModuleInfo> FindLoadedModule(const std::wstring& path) {
     return module ? GetModuleInfo(module) : std::nullopt;
 }
 
+std::optional<ModuleInfo> FindLoadedModuleNamed(const std::wstring& name) {
+    HMODULE module = name.empty() ? nullptr : GetModuleHandleW(name.c_str());
+    return module ? GetModuleInfo(module) : std::nullopt;
+}
+
 }
