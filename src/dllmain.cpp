@@ -63,10 +63,9 @@ HRESULT Register(const std::wstring& modulePath) {
     // The DLL that implements the class. Explorer creates it on its UI threads, which are single-threaded apartments.
     RETURN_IF_FAILED(SetValue(classKey + L"\\InProcServer32", nullptr, modulePath));
     RETURN_IF_FAILED(SetValue(classKey + L"\\InProcServer32", L"ThreadingModel", L"Apartment"));
-    // What Explorer needs to know to show the folder without loading the DLL: that it is a folder, with no
-    // subfolders, and its icon (the DLL's icon resource 1).
+    // What Explorer needs to know to show the folder without loading the DLL: that it is a folder, which has
+    // subfolders (the modules), and its icon (the DLL's icon resource 1).
     RETURN_IF_FAILED(SetValue(classKey + L"\\ShellFolder", L"Attributes", DWORD{ kFolderAttributes }));
-    RETURN_IF_FAILED(SetValue(classKey + L"\\ShellFolder", L"FolderValueFlags", static_cast<DWORD>(FWF_NOSUBFOLDERS)));
     RETURN_IF_FAILED(SetValue(classKey + L"\\DefaultIcon", nullptr, modulePath + L",-1"));
     // Last, so This PC never lists the folder before its class is complete.
     RETURN_IF_FAILED(SetValue(kThisPcNamespaceKey + clsid, nullptr, kModuleFolderDisplayName));
@@ -114,6 +113,8 @@ STDAPI DllCanUnloadNow() {
 
 STDAPI DllRegisterServer() try {
     const auto modulePath = wil::GetModuleFileNameW<std::wstring>(wil::GetModuleInstanceHandle());
+    // Start from nothing, so that values an earlier version wrote don't linger.
+    RETURN_IF_FAILED(Unregister());
     if (const HRESULT hr = Register(modulePath); FAILED(hr)) {
         // Leave nothing half-registered.
         Unregister();

@@ -5,7 +5,7 @@
 ![Build](https://img.shields.io/badge/Build-CMake-064F8C?logo=cmake&logoColor=white)
 ![License](https://img.shields.io/badge/License-MIT-green)
 
-A folder in Windows Explorer that shows the modules (DLLs and EXEs) loaded into Explorer itself: when and why each one loaded, who loaded it, who signed it, and what keeps it loaded. You can also drag and drop a DLL onto the folder to load it into Explorer, or unload one.
+A folder in Windows Explorer that shows the modules (DLLs and EXEs) loaded into Explorer itself: when and why each one loaded, who loaded it, who signed it, and what keeps it loaded. Open a module to see the functions it exports and the sections it is made of. You can also drag and drop a DLL onto the folder to load it into Explorer, or unload one.
 
 I wanted to better understand how Explorer namespace extensions work, so I came up with this project. It was written almost exclusively by GitHub Copilot, using a mix of Codex 5.2 and Gemini 3.
 
@@ -37,11 +37,20 @@ The history starts when Explorer first uses the folder, usually when you open it
 
 The folder shows the modules of whichever program displays it. That is usually Explorer, but an Open or Save dialog in another program shows that program's modules.
 
+### Inside a module
+
+Each module is a folder too. Double-click it, or expand it in the navigation pane, to find two lists, read from the module's file:
+
+- **Exports**: the functions (and data) the module offers to other modules, with each one's **Ordinal**, the number it can also be imported by, and its **Address** in memory. Some exports are only forwarded to a function of another module, shown in **Forwarded to**; the loader hands out that function instead.
+- **Sections**: the parts the module is made of, such as `.text` for its code and `.data` for its variables, with each one's **Address**, **Size**, and **Access**: whether the module's code may read, write, or execute it.
+
+The addresses are where the module is loaded, or was, for modules that unloaded. You can add each item's **RVA**, its address relative to the start of the module, as a column.
+
 ## 🖱️ What you can do
 
 - **Load a DLL into Explorer**: drag it onto the folder, or copy it and paste it into the folder.
 - **Copy module files**: drag rows to another folder, or press Ctrl+C.
-- **Right-click a module** for **Open file location** (also what double-clicking does), **Copy**, **Copy path**, **Unload**, and **Properties**.
+- **Right-click a module** for **Open** (also what double-clicking does), **Open file location**, **Copy**, **Copy path**, **Unload**, and **Properties**.
 - **Unload a module**: **Unload** calls `FreeLibrary` until all of the module's references are released, including the ones that code in Explorer still relies on. **That can crash Explorer**, so it asks first, showing how many references each module has. Windows never unloads pinned modules, or the ones Explorer loaded at startup because it imports them (directly or through other modules), so Unload is disabled for those, and for this extension itself.
 
 ## 🚀 Getting started
@@ -50,7 +59,7 @@ The folder shows the modules of whichever program displays it. That is usually E
 
 - Windows 10 or 11
 - [Visual Studio 2022](https://visualstudio.microsoft.com/) or newer, with the **Desktop development with C++** workload
-- [CMake](https://cmake.org/) 3.22 or later
+- [CMake](https://cmake.org/) 3.25 or later
 
 ### Build
 
@@ -58,17 +67,19 @@ The folder shows the modules of whichever program displays it. That is usually E
 git clone --recursive https://github.com/snowkoan/explorer_modules_extension.git
 cd explorer_modules_extension
 cmake -B build
-cmake --build build --config RelWithDebInfo
+cmake --build build --config Release
 ```
 
-The project uses [WIL](https://github.com/microsoft/wil) as a submodule. If you cloned without `--recursive`, run `git submodule update --init` first. Alternatively, `.\build.bat` fetches the submodule if needed and builds Debug; `.\build.bat release` builds Release. Adjust the paths below to match.
+The project uses [WIL](https://github.com/microsoft/wil) and [LIEF](https://github.com/lief-project/LIEF) as submodules. If you cloned without `--recursive`, run `git submodule update --init` first. Alternatively, `.\build.bat release` fetches the submodules if needed and does both CMake steps. The first build takes a few minutes, mostly for LIEF, which builds along with the project.
+
+Release builds are optimized and also write symbols (`.pdb`), for debugging inside Explorer. For a Debug build, use `--config Debug` (or just `.\build.bat`) and `Debug` in the paths below.
 
 ### Install
 
 Registration is per user, so it doesn't need administrator rights:
 
 ```powershell
-regsvr32 .\build\RelWithDebInfo\ExplorerModulesNamespace.dll
+regsvr32 .\build\Release\ExplorerModulesNamespace.dll
 ```
 
 Then open File Explorer (`Win+E`), go to **This PC**, and open **Explorer Modules**, listed under "Devices and drives" or "Network locations".
@@ -76,7 +87,7 @@ Then open File Explorer (`Win+E`), go to **This PC**, and open **Explorer Module
 ### Uninstall
 
 ```powershell
-regsvr32 /u .\build\RelWithDebInfo\ExplorerModulesNamespace.dll
+regsvr32 /u .\build\Release\ExplorerModulesNamespace.dll
 ```
 
 Once Explorer has used the folder, the DLL stays loaded until Explorer restarts (see "How it works" below). To delete or rebuild the DLL, restart Explorer after unregistering it: in Task Manager, right-click **Windows Explorer** and choose **Restart**.
@@ -84,7 +95,7 @@ Once Explorer has used the folder, the DLL stays loaded until Explorer restarts 
 ### Tests
 
 ```powershell
-ctest --test-dir build -C RelWithDebInfo --output-on-failure
+ctest --test-dir build -C Release --output-on-failure
 ```
 
 The tests load the DLL directly, without registering it, and use it the way Explorer does. They don't touch Explorer, and the registration test writes only to a scratch registry key, which it deletes.
@@ -102,7 +113,9 @@ Most of what the folder shows comes from the Windows module loader:
 
 From the moment Explorer first uses the folder, the loader calls into the extension for every module that loads or unloads, so the extension keeps itself loaded until Explorer exits.
 
-The code is C++23, with [WRL](https://learn.microsoft.com/cpp/cppcx/wrl/windows-runtime-library-template-library-wrl) for COM and [WIL](https://github.com/microsoft/wil) for resource handling and error reporting. [AGENTS.md](AGENTS.md) describes how the code is organized and its conventions.
+When you open a module, Explorer asks the folder for the module's own folder, and the extension creates one that reads the module's file. Modules are Portable Executable (PE) files, a format with a long tail of variations, so rather than parse it itself, the extension uses [LIEF](https://lief.re), a library for reading executable files. It reads the file from disk, not the module in memory, so the lists show what the file says, which is also there for modules that unloaded.
+
+The code is C++23, with [WRL](https://learn.microsoft.com/cpp/cppcx/wrl/windows-runtime-library-template-library-wrl) for COM, [WIL](https://github.com/microsoft/wil) for resource handling and error reporting, and LIEF for reading module files. [AGENTS.md](AGENTS.md) describes how the code is organized and its conventions.
 
 ## 🤝 Contributing
 

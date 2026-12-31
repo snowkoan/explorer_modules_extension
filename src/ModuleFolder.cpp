@@ -1,11 +1,13 @@
 #include "ModuleFolder.h"
 
 #include "EnumIDList.h"
+#include "FolderHelpers.h"
 #include "FolderViewCallback.h"
 #include "IidNames.h"
 #include "ItemContextMenu.h"
 #include "Loader.h"
 #include "Log.h"
+#include "ModuleContentsFolder.h"
 #include "ModuleHelpers.h"
 #include "ModuleHistory.h"
 #include "ModuleIcon.h"
@@ -21,36 +23,17 @@
 #include <wil/win32_helpers.h>
 #include <wrl/module.h>
 #include <algorithm>
-#include <cstring>
 #include <memory>
 #include <set>
 #include <thread>
 #include <vector>
 
 using Microsoft::WRL::ComPtr;
+using namespace FolderHelpers;
 
 CoCreatableClass(ModuleFolder);
 
 namespace {
-HRESULT MakeStrRet(const wchar_t* value, STRRET* result) {
-    if (!result) {
-        return E_POINTER;
-    }
-    wchar_t* dup = nullptr;
-    HRESULT hr = SHStrDupW(value, &dup);
-    if (FAILED(hr)) {
-        return hr;
-    }
-    result->uType = STRRET_WSTR;
-    result->pOleStr = dup;
-    return S_OK;
-}
-
-template <typename T>
-int CompareValues(T a, T b) {
-    return (a > b) - (a < b);
-}
-
 int ComparePaths(PCUIDLIST_RELATIVE pidl1, PCUIDLIST_RELATIVE pidl2) {
     auto path1 = Pidl::GetPath(pidl1);
     auto path2 = Pidl::GetPath(pidl2);
@@ -69,11 +52,6 @@ int CompareLoads(PCUIDLIST_RELATIVE pidl1, PCUIDLIST_RELATIVE pidl2) {
             reinterpret_cast<uintptr_t>(Pidl::GetBaseAddress(pidl2)));
     }
     return result;
-}
-
-// CompareIDs returns the sign of the comparison in the HRESULT code.
-HRESULT CompareResult(int result) {
-    return MAKE_HRESULT(SEVERITY_SUCCESS, 0, static_cast<USHORT>(static_cast<short>(CompareValues(result, 0))));
 }
 
 const ModuleHelpers::ImageInfo& ImageInfoOf(PCUIDLIST_RELATIVE pidl) {
@@ -171,13 +149,6 @@ struct ColumnDef {
     int (*compare)(PCUIDLIST_RELATIVE pidl1, PCUIDLIST_RELATIVE pidl2);
 };
 
-constexpr SHCOLSTATEF kTextColumn = SHCOLSTATE_TYPE_STR | SHCOLSTATE_ONBYDEFAULT;
-// These read the image file, so the view should fetch them off the UI thread.
-constexpr SHCOLSTATEF kSlowTextColumn = kTextColumn | SHCOLSTATE_SLOW;
-// Not shown until the user adds them to the view.
-constexpr SHCOLSTATEF kOptionalTextColumn = SHCOLSTATE_TYPE_STR;
-constexpr SHCOLSTATEF kOptionalSlowTextColumn = kOptionalTextColumn | SHCOLSTATE_SLOW;
-
 constexpr ColumnDef kColumns[] = {
     { L"Name", kTextColumn, 24, &PKEY_ItemNameDisplay, [](PCUIDLIST_RELATIVE pidl) {
         return std::wstring(PathFindFileNameW(Pidl::GetPath(pidl).c_str()));
@@ -207,9 +178,7 @@ constexpr ColumnDef kColumns[] = {
         return ImageInfoOf(pidl).description;
     }},
     { L"Base Address", kTextColumn, 18, nullptr, [](PCUIDLIST_RELATIVE pidl) {
-        wchar_t text[64] = {};
-        StringCchPrintfW(text, ARRAYSIZE(text), L"0x%p", Pidl::GetBaseAddress(pidl));
-        return std::wstring(text);
+        return AddressText(reinterpret_cast<uintptr_t>(Pidl::GetBaseAddress(pidl)));
     }, [](PCUIDLIST_RELATIVE pidl1, PCUIDLIST_RELATIVE pidl2) {
         return CompareValues(reinterpret_cast<uintptr_t>(Pidl::GetBaseAddress(pidl1)),
             reinterpret_cast<uintptr_t>(Pidl::GetBaseAddress(pidl2)));
@@ -240,7 +209,8 @@ constexpr UINT kColumnName = 0;
 
 // An item's parsing name, the name the shell uses to find it again, is its module's path: paths are unique among
 // loaded modules. An unloaded module can be listed next to a later load of the same file, so its parsing name also
-// has its load time: "C:\Windows\System32\x.dll|01DC7A2B3C4D5E6F".
+// has its load time: "C:\Windows\System32\x.dll|01DC7A2B3C4D5E6F". What is inside a module adds to its parsing
+// name (ModuleContentsFolder): "C:\Windows\System32\x.dll\Exports\CreateFileW".
 constexpr wchar_t kLoadTimeSeparator = L'|';
 
 std::wstring ParsingNameOf(PCUIDLIST_RELATIVE pidl) {
@@ -391,27 +361,41 @@ IFACEMETHODIMP ModuleFolder::GetCurFolder(PIDLIST_ABSOLUTE* pidl) {
     return S_OK;
 }
 
-IFACEMETHODIMP ModuleFolder::ParseDisplayName(HWND, IBindCtx*, LPWSTR displayName, ULONG* eaten,
+IFACEMETHODIMP ModuleFolder::ParseDisplayName(HWND hwnd, IBindCtx* bindCtx, LPWSTR displayName, ULONG* eaten,
     PIDLIST_RELATIVE* pidl, ULONG* attributes) try {
     if (!displayName || !pidl) {
         return E_INVALIDARG;
     }
     *pidl = nullptr;
 
-    // Accepts the parsing names produced by GetDisplayNameOf, of loaded and recently unloaded modules.
-    auto item = ParseItem(displayName);
-    if (!item) {
-        Log::Write(Log::Level::Info, L"ParseDisplayName: no module named %s", displayName);
-        return HRESULT_FROM_WIN32(ERROR_FILE_NOT_FOUND);
+    // Accepts the parsing names produced by GetDisplayNameOf, of loaded and recently unloaded modules, and of what is
+    // inside them: "C:\Windows\System32\x.dll\Exports\CreateFileW". A module's path has backslashes of its own, so
+    // the module's part of the name is the longest that names a module.
+    const std::wstring name(displayName);
+    size_t moduleEnd = name.size();
+    Pidl::UniqueChild item = ParseItem(name);
+    while (!item) {
+        moduleEnd = moduleEnd > 0 ? name.rfind(L'\\', moduleEnd - 1) : std::wstring::npos;
+        if (moduleEnd == std::wstring::npos) {
+            Log::Write(Log::Level::Info, L"ParseDisplayName: no module named %s", displayName);
+            return HRESULT_FROM_WIN32(ERROR_FILE_NOT_FOUND);
+        }
+        item = ParseItem(name.substr(0, moduleEnd));
+    }
+
+    if (moduleEnd < name.size()) {
+        RETURN_IF_FAILED_EXPECTED(ParseInside(this, item.get(), name.substr(moduleEnd + 1), hwnd, bindCtx, pidl,
+            attributes));
+    } else {
+        if (attributes) {
+            PCUITEMID_CHILD child = item.get();
+            RETURN_IF_FAILED(GetAttributesOf(1, &child, attributes));
+        }
+        *pidl = item.release();
     }
     if (eaten) {
-        *eaten = static_cast<ULONG>(wcslen(displayName));
+        *eaten = static_cast<ULONG>(name.size());
     }
-    if (attributes) {
-        PCUITEMID_CHILD child = item.get();
-        RETURN_IF_FAILED(GetAttributesOf(1, &child, attributes));
-    }
-    *pidl = item.release();
     return S_OK;
 } CATCH_RETURN();
 
@@ -420,8 +404,8 @@ IFACEMETHODIMP ModuleFolder::EnumObjects(HWND, SHCONTF flags, IEnumIDList** enum
         return E_POINTER;
     }
     *enumIdList = nullptr;
-    // All items are files; folder-only enumerations, like the navigation pane's, get nothing.
-    if (!(flags & SHCONTF_NONFOLDERS)) {
+    // All items are folders, which open to what their files contain.
+    if (!(flags & SHCONTF_FOLDERS)) {
         return S_FALSE;
     }
 
@@ -454,12 +438,29 @@ IFACEMETHODIMP ModuleFolder::EnumObjects(HWND, SHCONTF flags, IEnumIDList** enum
     return enumerator.CopyTo(enumIdList);
 } CATCH_RETURN();
 
-IFACEMETHODIMP ModuleFolder::BindToObject(PCUIDLIST_RELATIVE, IBindCtx*, REFIID, void** ppv) {
-    if (ppv) {
-        *ppv = nullptr;
+IFACEMETHODIMP ModuleFolder::BindToObject(PCUIDLIST_RELATIVE pidl, IBindCtx* bindCtx, REFIID riid, void** ppv) try {
+    if (!ppv) {
+        return E_POINTER;
     }
-    return E_NOTIMPL;
-}
+    *ppv = nullptr;
+    if (!Pidl::IsModule(pidl)) {
+        return E_INVALIDARG;
+    }
+    if (!rootPidl_) {
+        Log::Write(Log::Level::Warn, L"BindToObject called without root PIDL");
+        return E_UNEXPECTED;
+    }
+    // A module opens to the lists of what its file contains. pidl can go on into them.
+    Pidl::UniqueChild item(ILCloneFirst(pidl));
+    RETURN_IF_NULL_ALLOC(item);
+    Pidl::UniqueAbsolute modulePidl(ILCombine(rootPidl_.get(), item.get()));
+    RETURN_IF_NULL_ALLOC(modulePidl);
+    ComPtr<IShellFolder> module;
+    RETURN_IF_FAILED(Microsoft::WRL::MakeAndInitialize<ModuleContentsFolder>(&module, modulePidl.get(),
+        FullParsingNameOf(item.get()), Pidl::GetPath(pidl), Pidl::GetBaseAddress(pidl), std::nullopt));
+    PCUIDLIST_RELATIVE rest = ILNext(pidl);
+    return ILIsEmpty(rest) ? module.CopyTo(riid, ppv) : module->BindToObject(rest, bindCtx, riid, ppv);
+} CATCH_RETURN();
 
 IFACEMETHODIMP ModuleFolder::BindToStorage(PCUIDLIST_RELATIVE, IBindCtx*, REFIID, void** ppv) {
     if (ppv) {
@@ -473,16 +474,10 @@ IFACEMETHODIMP ModuleFolder::CompareIDs(LPARAM lParam, PCUIDLIST_RELATIVE pidl1,
         return E_INVALIDARG;
     }
 
-    const bool ours1 = Pidl::IsOurPidl(pidl1);
-    const bool ours2 = Pidl::IsOurPidl(pidl2);
+    const bool ours1 = Pidl::IsModule(pidl1);
+    const bool ours2 = Pidl::IsModule(pidl2);
     if (!ours1 || !ours2) {
-        // Not items of this folder, but the order must still be consistent: ours first, the others by their bytes.
-        if (ours1 != ours2) {
-            return CompareResult(ours1 ? -1 : 1);
-        }
-        const USHORT cb1 = pidl1->mkid.cb;
-        const USHORT cb2 = pidl2->mkid.cb;
-        return CompareResult(cb1 != cb2 ? CompareValues(cb1, cb2) : memcmp(pidl1, pidl2, cb1));
+        return CompareUnknown(ours1, ours2, pidl1, pidl2);
     }
 
     // lParam says how to compare: SHCIDS_CANONICALONLY asks whether the IDs are the same item, SHCIDS_ALLFIELDS
@@ -511,7 +506,8 @@ IFACEMETHODIMP ModuleFolder::CompareIDs(LPARAM lParam, PCUIDLIST_RELATIVE pidl1,
             result = CompareLoads(pidl1, pidl2);
         }
     }
-    return CompareResult(result);
+    // The same module: compare what the IDs go on to inside it, such as its Exports and Sections lists.
+    return result != 0 ? CompareResult(result) : CompareRest(this, lParam, pidl1, pidl2);
 } CATCH_RETURN();
 
 IFACEMETHODIMP ModuleFolder::CreateViewObject(HWND owner, REFIID riid, void** ppv) {
@@ -554,7 +550,7 @@ IFACEMETHODIMP ModuleFolder::GetAttributesOf(UINT cidl, PCUITEMID_CHILD_ARRAY ap
     SFGAOF attributes = folder ? kFolderAttributes : kItemAttributes;
     // Unloaded modules show dimmed, like hidden files.
     if (!folder && std::all_of(apidl, apidl + cidl,
-        [](PCUITEMID_CHILD pidl) { return Pidl::IsOurPidl(pidl) && Pidl::GetUnloadTime(pidl) != 0; })) {
+        [](PCUITEMID_CHILD pidl) { return Pidl::IsModule(pidl) && Pidl::GetUnloadTime(pidl) != 0; })) {
         attributes |= SFGAO_GHOSTED;
     }
     // Callers pass in the attributes they want to know about; some pass 0 for all of them.
@@ -580,7 +576,7 @@ IFACEMETHODIMP ModuleFolder::GetUIObjectOf(HWND owner, UINT cidl, PCUITEMID_CHIL
         return QueryInterface(riid, ppv);
     }
     if (cidl == 1 && IsEqualIID(riid, IID_IExtractIconW)) {
-        if (!Pidl::IsOurPidl(apidl[0])) {
+        if (!Pidl::IsModule(apidl[0])) {
             return E_INVALIDARG;
         }
         ComPtr<IExtractIconW> icon;
@@ -595,7 +591,7 @@ IFACEMETHODIMP ModuleFolder::GetUIObjectOf(HWND owner, UINT cidl, PCUITEMID_CHIL
     std::vector<ModuleHelpers::ModuleInfo> items;
     items.reserve(cidl);
     for (UINT i = 0; i < cidl; ++i) {
-        if (!Pidl::IsOurPidl(apidl[i])) {
+        if (!Pidl::IsModule(apidl[i])) {
             Log::Write(Log::Level::Warn, L"GetUIObjectOf: PIDL %u is not ours", i);
             return E_INVALIDARG;
         }
@@ -612,7 +608,15 @@ IFACEMETHODIMP ModuleFolder::GetUIObjectOf(HWND owner, UINT cidl, PCUITEMID_CHIL
         return ModuleHelpers::CreateFileDataObject(paths, riid, ppv);
     }
     if (IsEqualIID(riid, IID_IContextMenu)) {
-        auto menu = Microsoft::WRL::Make<ItemContextMenu>(std::move(items));
+        // Open browses to the items, so it needs to know where they are.
+        std::vector<Pidl::UniqueAbsolute> itemPidls;
+        if (rootPidl_) {
+            for (UINT i = 0; i < cidl; ++i) {
+                itemPidls.emplace_back(ILCombine(rootPidl_.get(), apidl[i]));
+                RETURN_IF_NULL_ALLOC(itemPidls.back());
+            }
+        }
+        auto menu = Microsoft::WRL::Make<ItemContextMenu>(std::move(items), std::move(itemPidls));
         if (!menu) {
             return E_OUTOFMEMORY;
         }
@@ -627,28 +631,26 @@ IFACEMETHODIMP ModuleFolder::GetDisplayNameOf(PCUITEMID_CHILD pidl, SHGDNF flags
     if (!pidl || !name) {
         return E_INVALIDARG;
     }
-    if (!Pidl::IsOurPidl(pidl)) {
+    if (!Pidl::IsModule(pidl)) {
         return E_INVALIDARG;
     }
     if (!(flags & SHGDN_FORPARSING)) {
         return MakeStrRet(PathFindFileNameW(Pidl::GetPath(pidl).c_str()), name);
     }
-
     // Parsing names must be unique, and file names are not (Explorer loads both the System32 and the
     // WinSxS comctl32.dll), so parse by full module path. ParseDisplayName accepts the same string.
-    const auto parsingName = ParsingNameOf(pidl);
-    if ((flags & SHGDN_INFOLDER) || !rootPidl_) {
-        return MakeStrRet(parsingName.c_str(), name);
+    const auto parsingName = (flags & SHGDN_INFOLDER) ? ParsingNameOf(pidl) : FullParsingNameOf(pidl);
+    return MakeStrRet(parsingName.c_str(), name);
+} CATCH_RETURN();
+
+std::wstring ModuleFolder::FullParsingNameOf(PCUITEMID_CHILD pidl) const {
+    if (!rootPidl_) {
+        return ParsingNameOf(pidl);
     }
     wil::unique_cotaskmem_string folderName;
-    HRESULT hr = SHGetNameFromIDList(rootPidl_.get(), SIGDN_DESKTOPABSOLUTEPARSING, folderName.put());
-    if (FAILED(hr)) {
-        Log::Write(Log::Level::Error, L"GetDisplayNameOf: folder parsing name failed: 0x%08X", hr);
-        return hr;
-    }
-    std::wstring fullName = std::wstring(folderName.get()) + L"\\" + parsingName;
-    return MakeStrRet(fullName.c_str(), name);
-} CATCH_RETURN();
+    THROW_IF_FAILED(SHGetNameFromIDList(rootPidl_.get(), SIGDN_DESKTOPABSOLUTEPARSING, folderName.put()));
+    return std::wstring(folderName.get()) + L"\\" + ParsingNameOf(pidl);
+}
 
 IFACEMETHODIMP ModuleFolder::SetNameOf(HWND, PCUITEMID_CHILD, LPCWSTR, SHGDNF, PITEMID_CHILD* newPidl) {
     if (newPidl) {
@@ -691,7 +693,7 @@ IFACEMETHODIMP ModuleFolder::GetDetailsEx(PCUITEMID_CHILD pidl, const SHCOLUMNID
         return E_INVALIDARG;
     }
     VariantInit(variant);
-    if (!Pidl::IsOurPidl(pidl)) {
+    if (!Pidl::IsModule(pidl)) {
         return E_INVALIDARG;
     }
     for (const auto& list : kPropertyLists) {
@@ -724,7 +726,7 @@ IFACEMETHODIMP ModuleFolder::GetDetailsOf(PCUITEMID_CHILD pidl, UINT column, SHE
     }
 
     // Item request
-    if (!Pidl::IsOurPidl(pidl)) {
+    if (!Pidl::IsModule(pidl)) {
         Log::Write(Log::Level::Warn, L"GetDetailsOf: Invalid PIDL for column %u", column);
         return E_INVALIDARG;
     }

@@ -53,15 +53,17 @@ VOID CALLBACK FolderViewCallback::OnNotifyTimer(PTP_CALLBACK_INSTANCE, PVOID con
         auto lock = self->lock_.lock_exclusive();
         events.swap(self->pending_);
     }
+    // Items are folders, so these are the folder events; the navigation pane, which lists only folders, follows
+    // them too.
     for (const auto& event : events) {
         auto item = Pidl::Create(event.path, event.baseAddress, event.size, event.loadTime);
         if (event.loaded) {
-            NotifyItem(SHCNE_CREATE, self->folderPidl_.get(), item.get());
+            NotifyItem(SHCNE_MKDIR, self->folderPidl_.get(), item.get());
             continue;
         }
         // The module stays listed, dimmed. Renaming its item to the unloaded version makes the view update the row
         // in place; a delete and a create would move it and remove it from the selection.
         auto unloaded = Pidl::Create(event.path, event.baseAddress, event.size, event.loadTime, event.unloadTime);
-        NotifyItem(SHCNE_RENAMEITEM, self->folderPidl_.get(), item.get(), unloaded.get());
+        NotifyItem(SHCNE_RENAMEFOLDER, self->folderPidl_.get(), item.get(), unloaded.get());
     }
 } CATCH_LOG();

@@ -1,4 +1,4 @@
-cmake_minimum_required(VERSION 3.22)
+cmake_minimum_required(VERSION 3.25)
 project(ExplorerModulesNamespace LANGUAGES CXX RC)
 
 set(CMAKE_CXX_STANDARD 23)
@@ -13,11 +13,15 @@ add_library(ExplorerModulesNamespace SHARED
     src/dllmain.cpp
     src/DllNotification.cpp
     src/EnumIDList.cpp
+    src/FolderHelpers.cpp
     src/FolderViewCallback.cpp
     src/IidNames.cpp
     src/ItemContextMenu.cpp
+    src/ListContextMenu.cpp
     src/Loader.cpp
     src/Log.cpp
+    src/ModuleContents.cpp
+    src/ModuleContentsFolder.cpp
     src/ModuleFolder.cpp
     src/ModuleHelpers.cpp
     src/ModuleHistory.cpp
@@ -36,6 +40,24 @@ if (NOT EXISTS ${WIL_INCLUDE_DIR}/wil/resource.h)
 endif()
 target_include_directories(ExplorerModulesNamespace SYSTEM PRIVATE ${WIL_INCLUDE_DIR})
 
+# LIEF reads the module files, for the Exports and Sections folders inside each module. Build only its PE support,
+# which needs its COFF support, as a static library. SYSTEM keeps its headers' warnings out of our /W4 /WX build.
+if (NOT EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/external/lief/CMakeLists.txt)
+    message(FATAL_ERROR "LIEF submodule is missing. Run: git submodule update --init")
+endif()
+set(LIEF_ELF OFF)
+set(LIEF_MACHO OFF)
+set(LIEF_DEX OFF)
+set(LIEF_ART OFF)
+set(LIEF_C_API OFF)
+set(LIEF_EXAMPLES OFF)
+set(LIEF_ENABLE_JSON OFF)
+set(LIEF_LOGGING OFF)
+set(LIEF_USE_CCACHE OFF)
+set(LIEF_INSTALL OFF)
+add_subdirectory(external/lief EXCLUDE_FROM_ALL SYSTEM)
+target_link_libraries(ExplorerModulesNamespace PRIVATE LIEF::LIEF)
+
 target_compile_definitions(ExplorerModulesNamespace PRIVATE
     UNICODE
     _UNICODE
@@ -51,8 +73,12 @@ if (MSVC)
     target_compile_options(ExplorerModulesNamespace PRIVATE
         /W4 /WX /sdl /Zi
     )
+    # /DEBUG also stops the linker from removing unused functions (/OPT:REF) and merging identical ones (/OPT:ICF),
+    # so turn those back on for release builds. RelWithDebInfo links incrementally, which can't do either.
     target_link_options(ExplorerModulesNamespace PRIVATE
         /DEBUG
+        $<$<CONFIG:Release,MinSizeRel>:/OPT:REF>
+        $<$<CONFIG:Release,MinSizeRel>:/OPT:ICF>
     )
 endif()
 

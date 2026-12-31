@@ -10,9 +10,11 @@ inline constexpr wchar_t kModuleFolderDisplayName[] = L"Explorer Modules";
 
 // Attributes of the folder itself. Explorer reads them from the registry (written by DllRegisterServer)
 // without loading the DLL, and GetAttributesOf returns them when asked about the folder.
-inline constexpr SFGAOF kFolderAttributes = SFGAO_FOLDER | SFGAO_DROPTARGET;
-// Attributes of every item. Items can be copied or dragged out as their module files.
-inline constexpr SFGAOF kItemAttributes = SFGAO_READONLY | SFGAO_CANCOPY | SFGAO_CANLINK;
+inline constexpr SFGAOF kFolderAttributes = SFGAO_FOLDER | SFGAO_HASSUBFOLDER | SFGAO_DROPTARGET;
+// Attributes of every item. Items are folders, which open to what their module files contain (ModuleContentsFolder),
+// and can be copied or dragged out as those files.
+inline constexpr SFGAOF kItemAttributes =
+    SFGAO_FOLDER | SFGAO_HASSUBFOLDER | SFGAO_READONLY | SFGAO_CANCOPY | SFGAO_CANLINK;
 
 // The "Explorer Modules" folder. It lists the modules loaded in the process that hosts it, usually explorer.exe,
 // and loads modules dragged and dropped onto it.
@@ -28,6 +30,7 @@ inline constexpr SFGAOF kItemAttributes = SFGAO_READONLY | SFGAO_CANCOPY | SFGAO
 //     context menu, and the data object for dragging and copying.
 //   - CreateViewObject creates the window that shows the folder: the system's standard view (DefView), which calls
 //     all of the above.
+//   - BindToObject creates the folder of an item, when the user opens a module.
 //
 // ChainInterfaces makes QueryInterface answer for each base interface too, from a single vtable.
 class __declspec(uuid("6B4E2E3B-3D6B-4D4E-9A1C-0F0C8D8E8F11")) ModuleFolder final
@@ -78,6 +81,9 @@ public:
     IFACEMETHODIMP Drop(IDataObject* dataObject, DWORD keyState, POINTL pt, DWORD* effect) override;
 
 private:
+    // The item's parsing name, after the folder's own if the folder knows where it is.
+    std::wstring FullParsingNameOf(PCUITEMID_CHILD pidl) const;
+
     Pidl::UniqueAbsolute rootPidl_;
     // Whether the data being dragged over the folder is files it can load.
     bool canDrop_ = false;

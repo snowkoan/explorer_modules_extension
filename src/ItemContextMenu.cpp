@@ -1,4 +1,5 @@
 #include "ItemContextMenu.h"
+#include "FolderHelpers.h"
 #include "Log.h"
 #include "Pidl.h"
 
@@ -16,6 +17,7 @@ using ModuleHelpers::UnloadStatus;
 
 namespace {
 enum Command : UINT {
+    kCmdOpen,
     kCmdOpenLocation,
     kCmdCopy,
     kCmdCopyPath,
@@ -33,6 +35,7 @@ struct CommandDef {
 
 // Indexed by Command. The view runs "copy" for Ctrl+C.
 constexpr CommandDef kCommands[kCmdCount] = {
+    { "open", L"open", L"&Open", L"Opens the module, to show its exports and sections." },
     { "openlocation", L"openlocation", L"Open file &location", L"Opens the folder that contains the module and selects it." },
     { "copy", L"copy", L"&Copy", L"Copies the module file, to paste it somewhere else." },
     { "copypath", L"copypath", L"Copy &path", L"Copies the full path of the module to the clipboard." },
@@ -41,7 +44,7 @@ constexpr CommandDef kCommands[kCmdCount] = {
 };
 
 // Runs on double-click and Enter.
-constexpr UINT kDefaultCommand = kCmdOpenLocation;
+constexpr UINT kDefaultCommand = kCmdOpen;
 
 constexpr wchar_t kMessageTitle[] = L"Explorer Modules";
 
@@ -168,8 +171,22 @@ bool ConfirmUnload(HWND owner, const std::vector<ModuleHelpers::ModuleInfo>& ite
 }
 } // namespace
 
-ItemContextMenu::ItemContextMenu(std::vector<ModuleHelpers::ModuleInfo> items)
-    : items_(std::move(items)) {
+ItemContextMenu::ItemContextMenu(std::vector<ModuleHelpers::ModuleInfo> items,
+    std::vector<Pidl::UniqueAbsolute> itemPidls)
+    : items_(std::move(items)), itemPidls_(std::move(itemPidls)) {
+}
+
+IFACEMETHODIMP ItemContextMenu::SetSite(IUnknown* site) {
+    site_ = site;
+    return S_OK;
+}
+
+IFACEMETHODIMP ItemContextMenu::GetSite(REFIID riid, void** ppv) {
+    if (!ppv) {
+        return E_POINTER;
+    }
+    *ppv = nullptr;
+    return site_ ? site_.CopyTo(riid, ppv) : E_FAIL;
 }
 
 std::vector<std::wstring> ItemContextMenu::Paths() const {
@@ -194,7 +211,9 @@ IFACEMETHODIMP ItemContextMenu::QueryContextMenu(HMENU menu, UINT index, UINT id
         if (defaultOnly && cmd != kDefaultCommand) {
             continue;
         }
-        const UINT state = cmd == kCmdUnload && !CanUnloadAny(PlanUnload(items_)) ? MF_GRAYED : MF_ENABLED;
+        const bool disabled = (cmd == kCmdOpen && itemPidls_.empty()) ||
+            (cmd == kCmdUnload && !CanUnloadAny(PlanUnload(items_)));
+        const UINT state = disabled ? MF_GRAYED : MF_ENABLED;
         if (!InsertMenuW(menu, index++, MF_BYPOSITION | MF_STRING | state, idCmdFirst + cmd, kCommands[cmd].text)) {
             return HRESULT_FROM_WIN32(GetLastError());
         }
@@ -212,6 +231,8 @@ IFACEMETHODIMP ItemContextMenu::InvokeCommand(LPCMINVOKECOMMANDINFO info) try {
     }
     const bool showUi = !(info->fMask & CMIC_MASK_FLAG_NO_UI);
     switch (CommandFromInvokeInfo(info)) {
+    case kCmdOpen:
+        return FolderHelpers::OpenFolders(site_.Get(), itemPidls_);
     case kCmdOpenLocation:
         return OpenFileLocations();
     case kCmdCopy:

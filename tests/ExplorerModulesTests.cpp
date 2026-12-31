@@ -76,10 +76,11 @@ ComPtr<IShellFolder2> CreateFolder(const std::wstring& dllPath, PCIDLIST_ABSOLUT
     return folder;
 }
 
-std::vector<UniqueIdList> Enumerate(IShellFolder* folder) {
+// Views ask for folders and other items alike; the navigation pane asks for folders only.
+std::vector<UniqueIdList> Enumerate(IShellFolder* folder, SHCONTF flags = SHCONTF_FOLDERS | SHCONTF_NONFOLDERS) {
     std::vector<UniqueIdList> items;
     ComPtr<IEnumIDList> enumerator;
-    if (folder->EnumObjects(nullptr, SHCONTF_NONFOLDERS, &enumerator) != S_OK) {
+    if (folder->EnumObjects(nullptr, flags, &enumerator) != S_OK) {
         return items;
     }
     LPITEMIDLIST item = nullptr;
@@ -153,6 +154,38 @@ UniqueIdList Parse(IShellFolder* folder, std::wstring name) {
         return nullptr;
     }
     return UniqueIdList(pidl);
+}
+
+// The folder of an item, the way a view opens it.
+ComPtr<IShellFolder2> BindTo(IShellFolder* folder, LPCITEMIDLIST pidl) {
+    ComPtr<IShellFolder2> child;
+    if (!pidl || FAILED(folder->BindToObject(pidl, nullptr, IID_PPV_ARGS(&child)))) {
+        return nullptr;
+    }
+    return child;
+}
+
+// Whether two ID lists are the same bytes. ILIsEqual would ask the folders above them, which here include a file
+// system folder that doesn't know our items.
+bool SameIds(LPCITEMIDLIST a, LPCITEMIDLIST b) {
+    return a && b && ILGetSize(a) == ILGetSize(b) && std::memcmp(a, b, ILGetSize(a)) == 0;
+}
+
+UINT IdCount(LPCITEMIDLIST pidl) {
+    UINT count = 0;
+    for (; pidl && pidl->mkid.cb; pidl = ILNext(pidl)) {
+        ++count;
+    }
+    return count;
+}
+
+// Export names are ASCII.
+std::string Narrow(const std::wstring& text) {
+    std::string narrow;
+    for (wchar_t c : text) {
+        narrow.push_back(static_cast<char>(c));
+    }
+    return narrow;
 }
 
 PCUITEMID_CHILD FindByFileName(const std::vector<UniqueIdList>& items, IShellFolder* folder, const wchar_t* name) {
@@ -230,11 +263,17 @@ std::wstring NextUnloadedSystemDll() {
     return {};
 }
 
-HRESULT InvokeVerb(IShellFolder* folder, PCUITEMID_CHILD item, const char* verbA, const wchar_t* verbW) {
+// Runs a command on the selected items, without UI. site stands for the view, which menus can ask for its window.
+HRESULT InvokeVerb(IShellFolder* folder, std::vector<PCUITEMID_CHILD> items, const char* verbA,
+    const wchar_t* verbW, IUnknown* site = nullptr) {
     ComPtr<IContextMenu> menu;
-    HRESULT hr = folder->GetUIObjectOf(nullptr, 1, &item, IID_IContextMenu, nullptr, &menu);
+    HRESULT hr = folder->GetUIObjectOf(nullptr, static_cast<UINT>(items.size()), items.data(), IID_IContextMenu,
+        nullptr, &menu);
     if (FAILED(hr)) {
         return hr;
+    }
+    if (site) {
+        IUnknown_SetSite(menu.Get(), site);
     }
     CMINVOKECOMMANDINFOEX info = { sizeof(info) };
     info.fMask = CMIC_MASK_FLAG_NO_UI | (verbW ? CMIC_MASK_UNICODE : 0);
@@ -242,6 +281,57 @@ HRESULT InvokeVerb(IShellFolder* folder, PCUITEMID_CHILD item, const char* verbA
     info.lpVerbW = verbW;
     return menu->InvokeCommand(reinterpret_cast<CMINVOKECOMMANDINFO*>(&info));
 }
+
+HRESULT InvokeVerb(IShellFolder* folder, PCUITEMID_CHILD item, const char* verbA, const wchar_t* verbW,
+    IUnknown* site = nullptr) {
+    return InvokeVerb(folder, std::vector<PCUITEMID_CHILD>{ item }, verbA, verbW, site);
+}
+
+// The shell browser of a view's window, as a context menu finds it through its site. It records where it is asked
+// to browse instead of going there.
+class FakeBrowser final
+    : public Microsoft::WRL::RuntimeClass<Microsoft::WRL::RuntimeClassFlags<Microsoft::WRL::ClassicCom>,
+        IServiceProvider, IShellBrowser> {
+public:
+    struct Browse {
+        UniqueIdList pidl;
+        UINT flags;
+    };
+    std::vector<Browse> browsed;
+
+    IUnknown* AsSite() {
+        return static_cast<IServiceProvider*>(this);
+    }
+
+    // IServiceProvider
+    IFACEMETHODIMP QueryService(REFGUID service, REFIID riid, void** ppv) override {
+        if (IsEqualGUID(service, SID_SShellBrowser)) {
+            return QueryInterface(riid, ppv);
+        }
+        *ppv = nullptr;
+        return E_NOINTERFACE;
+    }
+
+    // IShellBrowser
+    IFACEMETHODIMP BrowseObject(LPCITEMIDLIST pidl, UINT flags) override {
+        browsed.push_back({ UniqueIdList(ILClone(pidl)), flags });
+        return S_OK;
+    }
+    IFACEMETHODIMP GetWindow(HWND*) override { return E_NOTIMPL; }
+    IFACEMETHODIMP ContextSensitiveHelp(BOOL) override { return E_NOTIMPL; }
+    IFACEMETHODIMP InsertMenusSB(HMENU, LPOLEMENUGROUPWIDTHS) override { return E_NOTIMPL; }
+    IFACEMETHODIMP SetMenuSB(HMENU, HOLEMENU, HWND) override { return E_NOTIMPL; }
+    IFACEMETHODIMP RemoveMenusSB(HMENU) override { return E_NOTIMPL; }
+    IFACEMETHODIMP SetStatusTextSB(LPCWSTR) override { return E_NOTIMPL; }
+    IFACEMETHODIMP EnableModelessSB(BOOL) override { return E_NOTIMPL; }
+    IFACEMETHODIMP TranslateAcceleratorSB(MSG*, WORD) override { return E_NOTIMPL; }
+    IFACEMETHODIMP GetViewStateStream(DWORD, IStream**) override { return E_NOTIMPL; }
+    IFACEMETHODIMP GetControlWindow(UINT, HWND*) override { return E_NOTIMPL; }
+    IFACEMETHODIMP SendControlMsg(UINT, UINT, WPARAM, LPARAM, LRESULT*) override { return E_NOTIMPL; }
+    IFACEMETHODIMP QueryActiveShellView(IShellView**) override { return E_NOTIMPL; }
+    IFACEMETHODIMP OnViewWindowActive(IShellView*) override { return E_NOTIMPL; }
+    IFACEMETHODIMP SetToolbarItems(LPTBBUTTONSB, UINT, UINT) override { return E_NOTIMPL; }
+};
 
 // Whether the item's context menu has an enabled Unload command.
 bool CanUnload(IShellFolder* folder, PCUITEMID_CHILD item) {
@@ -262,15 +352,28 @@ bool CanUnload(IShellFolder* folder, PCUITEMID_CHILD item) {
     return false;
 }
 
-// Builds an item ID with our layout from raw parts, so tests can corrupt any field.
-std::vector<BYTE> MakeRawItem(DWORD signature, WORD version, const wchar_t* path, size_t pathBytes) {
-    Pidl::PidlData data = { signature, version, 0x10000, 0x2000, 0x01DC000000000000, 0 };
-    const USHORT cb = static_cast<USHORT>(sizeof(USHORT) + sizeof(data) + pathBytes);
+// Builds an item ID, followed by the ID list's terminator, from a header and the strings after it.
+template <typename Header>
+std::vector<BYTE> MakeRawId(const Header& header, const wchar_t* strings, size_t stringBytes) {
+    const USHORT cb = static_cast<USHORT>(sizeof(USHORT) + sizeof(header) + stringBytes);
     std::vector<BYTE> bytes(cb + sizeof(USHORT));
     std::memcpy(bytes.data(), &cb, sizeof(cb));
-    std::memcpy(bytes.data() + sizeof(cb), &data, sizeof(data));
-    std::memcpy(bytes.data() + sizeof(cb) + sizeof(data), path, pathBytes);
+    std::memcpy(bytes.data() + sizeof(cb), &header, sizeof(header));
+    std::memcpy(bytes.data() + sizeof(cb) + sizeof(header), strings, stringBytes);
     return bytes;
+}
+
+// Builds a module item ID with our layout from raw parts, so tests can corrupt any field.
+std::vector<BYTE> MakeRawItem(DWORD signature, WORD version, const wchar_t* path, size_t pathBytes) {
+    const Pidl::PidlData data = { signature, version, 0x10000, 0x2000, 0x01DC000000000000, 0 };
+    return MakeRawId(data, path, pathBytes);
+}
+
+// Builds the ID of an item inside a module: export 7 at 0x1000, named by the strings.
+std::vector<BYTE> MakeRawEntry(DWORD signature, WORD version, ModuleContents::Kind kind, WORD list,
+    const wchar_t* strings, size_t stringBytes) {
+    const Pidl::EntryData data = { signature, version, static_cast<WORD>(kind), list, 7, 0x1000, 0, 0 };
+    return MakeRawId(data, strings, stringBytes);
 }
 
 template <typename T>
@@ -430,7 +533,8 @@ public:
         SetWindowLongPtrW(window_.get(), GWLP_USERDATA, reinterpret_cast<LONG_PTR>(this));
         SHChangeNotifyEntry entry = { folder, FALSE };
         registration_ = SHChangeNotifyRegister(window_.get(), SHCNRF_ShellLevel | SHCNRF_NewDelivery,
-            SHCNE_CREATE | SHCNE_DELETE | SHCNE_RENAMEITEM | SHCNE_UPDATEITEM | SHCNE_UPDATEDIR, kMessage, 1, &entry);
+            SHCNE_CREATE | SHCNE_MKDIR | SHCNE_DELETE | SHCNE_RMDIR | SHCNE_RENAMEITEM | SHCNE_RENAMEFOLDER |
+                SHCNE_UPDATEITEM | SHCNE_UPDATEDIR, kMessage, 1, &entry);
     }
 
     ~ChangeWatcher() {
@@ -486,7 +590,7 @@ bool HasNotification(const Fixture& f, const std::vector<Notification>& notifica
         if (!EqualsIgnoreCase(PathOf(f.folder.Get(), item), path) || IsUnloaded(f.folder.Get(), item)) {
             continue;
         }
-        if (event != SHCNE_RENAMEITEM) {
+        if (event != SHCNE_RENAMEFOLDER) {
             return true;
         }
         PCUITEMID_CHILD newItem = notification.newItem ? ILFindLastID(notification.newItem.get()) : nullptr;
@@ -528,13 +632,15 @@ void TestEnumeration(Fixture& f) {
     CHECK(FindByFileName(items, f.folder.Get(), L"kernel32.dll") != nullptr);
     CHECK(FindByFileName(items, f.folder.Get(), FileNameOf(f.dllPath).c_str()) != nullptr);
 
+    // Modules are folders, so the navigation pane, which asks for folders only, lists them too.
+    CHECK(Enumerate(f.folder.Get(), SHCONTF_FOLDERS).size() == items.size());
     ComPtr<IEnumIDList> enumerator;
-    CHECK(f.folder->EnumObjects(nullptr, SHCONTF_FOLDERS, &enumerator) == S_FALSE && !enumerator);
+    CHECK(f.folder->EnumObjects(nullptr, SHCONTF_NONFOLDERS, &enumerator) == S_FALSE && !enumerator);
 }
 
 void TestEnumeratorPositions(Fixture& f) {
     ComPtr<IEnumIDList> enumerator;
-    CHECK(f.folder->EnumObjects(nullptr, SHCONTF_NONFOLDERS, &enumerator) == S_OK);
+    CHECK(f.folder->EnumObjects(nullptr, SHCONTF_FOLDERS | SHCONTF_NONFOLDERS, &enumerator) == S_OK);
     if (!enumerator) {
         return;
     }
@@ -914,7 +1020,7 @@ void TestContextMenu(Fixture& f) {
     CHECK(FAILED(menu.As(&menu2)));
 
     constexpr UINT kFirst = 100;
-    constexpr UINT kCommands = 5;
+    constexpr UINT kCommands = 6;
     wil::unique_hmenu full(CreatePopupMenu());
     CHECK(menu->QueryContextMenu(full.get(), 0, kFirst, kFirst + 50, CMF_NORMAL) == MAKE_HRESULT(0, 0, kCommands));
     CHECK(GetMenuItemCount(full.get()) == kCommands);
@@ -930,7 +1036,10 @@ void TestContextMenu(Fixture& f) {
     CHECK(SUCCEEDED(menu->QueryContextMenu(noDefault.get(), 0, kFirst, kFirst + 50, CMF_NODEFAULT)));
     CHECK(GetMenuDefaultItem(noDefault.get(), FALSE, 0) == static_cast<UINT>(-1));
 
-    const wchar_t* const kVerbs[kCommands] = { L"openlocation", L"copy", L"copypath", L"unload", L"properties" };
+    // Open, the default, opens the module like a folder.
+    const wchar_t* const kVerbs[kCommands] = {
+        L"open", L"openlocation", L"copy", L"copypath", L"unload", L"properties",
+    };
     for (UINT id = 0; id < kCommands; ++id) {
         CHECK(menu->GetCommandString(id, GCS_VALIDATEW, nullptr, nullptr, 0) == S_OK);
         wchar_t verbW[64] = {};
@@ -940,13 +1049,308 @@ void TestContextMenu(Fixture& f) {
     CHECK(menu->GetCommandString(kCommands, GCS_VALIDATEW, nullptr, nullptr, 0) == S_FALSE);
 
     char verbA[64] = {};
-    CHECK(SUCCEEDED(menu->GetCommandString(3, GCS_VERBA, nullptr, verbA, ARRAYSIZE(verbA))));
+    CHECK(SUCCEEDED(menu->GetCommandString(4, GCS_VERBA, nullptr, verbA, ARRAYSIZE(verbA))));
     CHECK(std::string(verbA) == "unload");
     char helpA[256] = {};
-    CHECK(SUCCEEDED(menu->GetCommandString(3, GCS_HELPTEXTA, nullptr, helpA, ARRAYSIZE(helpA))) && helpA[0]);
+    CHECK(SUCCEEDED(menu->GetCommandString(4, GCS_HELPTEXTA, nullptr, helpA, ARRAYSIZE(helpA))) && helpA[0]);
 
     CHECK(FAILED(InvokeVerb(f.folder.Get(), item, "nosuchverb", nullptr)));
     CHECK(FAILED(InvokeVerb(f.folder.Get(), item, "unload", L"nosuchverb")));
+}
+
+void TestModuleFolders(Fixture& f) {
+    const std::wstring kernel32 = ModulePath(GetModuleHandleW(L"kernel32.dll"));
+    auto module = Parse(f.folder.Get(), kernel32);
+    auto folder = module ? BindTo(f.folder.Get(), module.get()) : nullptr;
+    CHECK(folder);
+    if (!folder) {
+        return;
+    }
+    UniqueIdList modulePidl(ILCombine(f.folderPidl.get(), module.get()));
+    ComPtr<IPersistFolder2> persist;
+    UniqueIdList current;
+    CHECK(SUCCEEDED(folder.As(&persist)) && SUCCEEDED(persist->GetCurFolder(current.put())) &&
+        SameIds(current.get(), modulePidl.get()));
+
+    // A module holds two lists, which are folders.
+    auto lists = Enumerate(folder.Get(), SHCONTF_FOLDERS);
+    CHECK(lists.size() == 2);
+    CHECK(Enumerate(folder.Get(), SHCONTF_NONFOLDERS).empty());
+    if (lists.size() != 2) {
+        return;
+    }
+    CHECK(DisplayName(folder.Get(), lists[0].get(), SHGDN_NORMAL) == L"Exports");
+    CHECK(DisplayName(folder.Get(), lists[1].get(), SHGDN_NORMAL) == L"Sections");
+    SFGAOF attributes = 0;
+    CHECK(SUCCEEDED(folder->GetAttributesOf(0, nullptr, &attributes)) &&
+        attributes == (SFGAO_FOLDER | SFGAO_HASSUBFOLDER));
+    PCUITEMID_CHILD exportsItem = lists[0].get();
+    attributes = 0;
+    CHECK(SUCCEEDED(folder->GetAttributesOf(1, &exportsItem, &attributes)) && attributes == SFGAO_FOLDER);
+
+    // Lists look and open like any folder: their menu is the system's, whose default command is Open.
+    ComPtr<IExtractIconW> icon;
+    CHECK(SUCCEEDED(folder->GetUIObjectOf(nullptr, 1, &exportsItem, IID_IExtractIconW, nullptr, &icon)));
+    ComPtr<IContextMenu> menu;
+    CHECK(SUCCEEDED(folder->GetUIObjectOf(nullptr, 1, &exportsItem, IID_IContextMenu, nullptr, &menu)));
+    wil::unique_hmenu popup(CreatePopupMenu());
+    constexpr UINT kFirst = 100;
+    if (menu && SUCCEEDED(menu->QueryContextMenu(popup.get(), 0, kFirst, kFirst + 50, CMF_DEFAULTONLY))) {
+        const UINT id = GetMenuDefaultItem(popup.get(), FALSE, 0);
+        wchar_t verb[64] = {};
+        CHECK(id != static_cast<UINT>(-1) && SUCCEEDED(menu->GetCommandString(id - kFirst, GCS_VERBW, nullptr,
+            reinterpret_cast<LPSTR>(verb), ARRAYSIZE(verb))) && std::wstring(verb) == L"open");
+    }
+    auto listBrowser = Microsoft::WRL::Make<FakeBrowser>();
+    UniqueIdList exportsPidl(ILCombine(modulePidl.get(), exportsItem));
+    CHECK(SUCCEEDED(InvokeVerb(folder.Get(), exportsItem, "open", nullptr, listBrowser->AsSite())));
+    CHECK(listBrowser->browsed.size() == 1 && SameIds(listBrowser->browsed[0].pidl.get(), exportsPidl.get()));
+
+    // Lists hold no folders: the navigation pane gets nothing from them.
+    auto exports = BindTo(folder.Get(), exportsItem);
+    CHECK(exports);
+    if (!exports) {
+        return;
+    }
+    attributes = 0;
+    CHECK(SUCCEEDED(exports->GetAttributesOf(0, nullptr, &attributes)) && attributes == SFGAO_FOLDER);
+    CHECK(Enumerate(exports.Get(), SHCONTF_FOLDERS).empty());
+    auto entries = Enumerate(exports.Get(), SHCONTF_NONFOLDERS);
+    CHECK(!entries.empty());
+    if (entries.empty()) {
+        return;
+    }
+    PCUITEMID_CHILD entry = entries.front().get();
+    attributes = 0;
+    CHECK(SUCCEEDED(exports->GetAttributesOf(1, &entry, &attributes)) && attributes == 0);
+    ComPtr<IShellFolder> inside;
+    CHECK(FAILED(exports->BindToObject(entry, nullptr, IID_PPV_ARGS(&inside))));
+    ComPtr<IContextMenu> entryMenu;
+    CHECK(FAILED(exports->GetUIObjectOf(nullptr, 1, &entry, IID_IContextMenu, nullptr, &entryMenu)));
+
+    // Items of one level aren't items of another.
+    STRRET name = {};
+    CHECK(FAILED(exports->GetDisplayNameOf(exportsItem, SHGDN_NORMAL, &name)));
+    CHECK(FAILED(folder->GetDisplayNameOf(entry, SHGDN_NORMAL, &name)));
+    CHECK(FAILED(f.folder->GetDisplayNameOf(entry, SHGDN_NORMAL, &name)));
+    CHECK(FAILED(folder->GetDisplayNameOf(module.get(), SHGDN_NORMAL, &name)));
+
+    // Opening a module, which double-click does, browses to it in the view's window, or to several in new ones.
+    auto browser = Microsoft::WRL::Make<FakeBrowser>();
+    CHECK(SUCCEEDED(InvokeVerb(f.folder.Get(), module.get(), "open", nullptr, browser->AsSite())));
+    CHECK(browser->browsed.size() == 1 && SameIds(browser->browsed[0].pidl.get(), modulePidl.get()) &&
+        browser->browsed[0].flags == (SBSP_DEFBROWSER | SBSP_ABSOLUTE));
+    auto shell32 = Parse(f.folder.Get(), ModulePath(GetModuleHandleW(L"shell32.dll")));
+    browser->browsed.clear();
+    CHECK(shell32 && SUCCEEDED(InvokeVerb(f.folder.Get(), { module.get(), shell32.get() }, "open", nullptr,
+        browser->AsSite())));
+    CHECK(browser->browsed.size() == 2 && std::ranges::all_of(browser->browsed,
+        [](const FakeBrowser::Browse& browse) { return browse.flags == (SBSP_NEWBROWSER | SBSP_ABSOLUTE); }));
+}
+
+void TestExports(Fixture& f) {
+    HMODULE kernel32 = GetModuleHandleW(L"kernel32.dll");
+    auto exportsPidl = Parse(f.folder.Get(), ModulePath(kernel32) + L"\\Exports");
+    auto exports = BindTo(f.folder.Get(), exportsPidl.get());
+    CHECK(exports);
+    if (!exports) {
+        return;
+    }
+    const wchar_t* const kTitles[] = { L"Name", L"Ordinal", L"Address", L"Forwarded to", L"RVA" };
+    CHECK(ColumnCount(exports.Get()) == ARRAYSIZE(kTitles));
+    for (UINT column = 0; column < ARRAYSIZE(kTitles); ++column) {
+        CHECK(Details(exports.Get(), nullptr, column) == kTitles[column]);
+    }
+
+    // The loader finds the same addresses, by name and by ordinal. Forwarded exports have none of their own; the
+    // loader resolves them to the export they forward to, in another module.
+    auto items = Enumerate(exports.Get());
+    CHECK(items.size() > 1000);
+    size_t forwarded = 0;
+    size_t checked = 0;
+    for (const auto& item : items) {
+        const std::wstring name = Details(exports.Get(), item.get(), L"Name");
+        const std::wstring address = Details(exports.Get(), item.get(), L"Address");
+        const std::wstring forwardedTo = Details(exports.Get(), item.get(), L"Forwarded to");
+        const auto ordinal = static_cast<WORD>(wcstoul(Details(exports.Get(), item.get(), L"Ordinal").c_str(),
+            nullptr, 10));
+        CHECK(DisplayName(exports.Get(), item.get(), SHGDN_NORMAL) == name);
+        if (!forwardedTo.empty()) {
+            ++forwarded;
+            CHECK(address.empty() && forwardedTo.find(L'.') != std::wstring::npos);
+            continue;
+        }
+        const UINT64 value = wcstoull(address.c_str(), nullptr, 16);
+        CHECK(reinterpret_cast<UINT64>(GetProcAddress(kernel32, MAKEINTRESOURCEA(ordinal))) == value);
+        if (!name.starts_with(L"#")) {
+            CHECK(reinterpret_cast<UINT64>(GetProcAddress(kernel32, Narrow(name).c_str())) == value);
+        }
+        ++checked;
+    }
+    CHECK(forwarded > 0 && checked > 0);
+}
+
+void TestSections(Fixture& f) {
+    HMODULE kernel32 = GetModuleHandleW(L"kernel32.dll");
+    auto sectionsPidl = Parse(f.folder.Get(), ModulePath(kernel32) + L"\\Sections");
+    auto sections = BindTo(f.folder.Get(), sectionsPidl.get());
+    CHECK(sections);
+    if (!sections) {
+        return;
+    }
+    const wchar_t* const kTitles[] = { L"Name", L"Address", L"Size", L"Access", L"RVA", L"Characteristics" };
+    CHECK(ColumnCount(sections.Get()) == ARRAYSIZE(kTitles));
+    for (UINT column = 0; column < ARRAYSIZE(kTitles); ++column) {
+        CHECK(Details(sections.Get(), nullptr, column) == kTitles[column]);
+    }
+    // Sections are listed in the order they are in memory.
+    ULONG sort = 0;
+    ULONG display = 0;
+    CHECK(SUCCEEDED(sections->GetDefaultColumn(0, &sort, &display)) && sort == Column(sections.Get(), L"Address"));
+
+    // The loader mapped the same sections, which the section table in the loaded image describes.
+    auto items = Enumerate(sections.Get());
+    auto base = reinterpret_cast<const BYTE*>(kernel32);
+    auto headers = reinterpret_cast<const IMAGE_NT_HEADERS*>(
+        base + reinterpret_cast<const IMAGE_DOS_HEADER*>(base)->e_lfanew);
+    const WORD count = headers->FileHeader.NumberOfSections;
+    CHECK(items.size() == count);
+    const IMAGE_SECTION_HEADER* section = IMAGE_FIRST_SECTION(headers);
+    for (WORD i = 0; i < count && i < items.size(); ++i, ++section) {
+        PCUITEMID_CHILD item = items[i].get();
+        const auto rawName = reinterpret_cast<const char*>(section->Name);
+        const std::wstring name(rawName, rawName + strnlen(rawName, IMAGE_SIZEOF_SHORT_NAME));
+        CHECK(Details(sections.Get(), item, L"Name") == name);
+        CHECK(wcstoull(Details(sections.Get(), item, L"Address").c_str(), nullptr, 16) ==
+            reinterpret_cast<UINT64>(base + section->VirtualAddress));
+        CHECK(wcstoul(Details(sections.Get(), item, L"Size").c_str(), nullptr, 16) == section->Misc.VirtualSize);
+        CHECK(wcstoul(Details(sections.Get(), item, L"Characteristics").c_str(), nullptr, 16) ==
+            section->Characteristics);
+        if (name == L".text") {
+            CHECK(Details(sections.Get(), item, L"Access") == L"Read, Execute");
+        }
+    }
+}
+
+void TestNestedItems(Fixture& f) {
+    const std::wstring kernel32 = ModulePath(GetModuleHandleW(L"kernel32.dll"));
+    auto module = Parse(f.folder.Get(), kernel32);
+    auto exportsList = Parse(f.folder.Get(), kernel32 + L"\\Exports");
+    auto sectionsList = Parse(f.folder.Get(), kernel32 + L"\\Sections");
+    auto createFile = Parse(f.folder.Get(), kernel32 + L"\\Exports\\CreateFileW");
+    CHECK(module && exportsList && sectionsList && createFile);
+    if (!module || !exportsList || !sectionsList || !createFile) {
+        return;
+    }
+    CHECK(IdCount(module.get()) == 1 && IdCount(exportsList.get()) == 2 && IdCount(createFile.get()) == 3);
+
+    // Names match ignoring case, like file names. What isn't there, isn't found.
+    auto lowerCase = Parse(f.folder.Get(), kernel32 + L"\\exports\\createfilew");
+    CHECK(lowerCase && f.folder->CompareIDs(SHCIDS_ALLFIELDS, lowerCase.get(), createFile.get()) == S_OK);
+    CHECK(!Parse(f.folder.Get(), kernel32 + L"\\Imports"));
+    CHECK(!Parse(f.folder.Get(), kernel32 + L"\\Exports\\NoSuchFunction"));
+    CHECK(!Parse(f.folder.Get(), kernel32 + L"\\Exports\\CreateFileW\\More"));
+    CHECK(!Parse(f.folder.Get(), kernel32 + L"\\"));
+
+    // Full parsing names go on from the module's, and parse back.
+    auto exports = BindTo(f.folder.Get(), exportsList.get());
+    PCUITEMID_CHILD createFileItem = ILFindLastID(createFile.get());
+    CHECK(exports && DisplayName(exports.Get(), createFileItem, SHGDN_FORPARSING) ==
+        f.folderParsingName + L"\\" + kernel32 + L"\\Exports\\CreateFileW");
+    CHECK(exports && ParsingNameOf(exports.Get(), createFileItem) == L"CreateFileW");
+    CHECK(exports && Parse(exports.Get(), L"CreateFileW"));
+    auto module2 = BindTo(f.folder.Get(), module.get());
+    CHECK(module2 && DisplayName(module2.Get(), ILFindLastID(exportsList.get()), SHGDN_FORPARSING) ==
+        f.folderParsingName + L"\\" + kernel32 + L"\\Exports");
+
+    // Comparing goes on into the module: the module itself first, then what is inside it.
+    auto compare = [&](LPARAM lParam, LPCITEMIDLIST a, LPCITEMIDLIST b) {
+        return CompareCode(f.folder->CompareIDs(lParam, a, b));
+    };
+    auto createFileA = Parse(f.folder.Get(), kernel32 + L"\\Exports\\CreateFileA");
+    LPCITEMIDLIST ordered[] = { module.get(), exportsList.get(), createFile.get(), createFileA.get() };
+    for (LPARAM lParam : { LPARAM{ 0 }, LPARAM{ SHCIDS_CANONICALONLY }, LPARAM{ SHCIDS_ALLFIELDS } }) {
+        CHECK(compare(lParam, module.get(), exportsList.get()) < 0);
+        CHECK(compare(lParam, exportsList.get(), module.get()) > 0);
+        CHECK(compare(lParam, exportsList.get(), createFile.get()) < 0);
+        CHECK(compare(lParam, exportsList.get(), sectionsList.get()) ==
+            -compare(lParam, sectionsList.get(), exportsList.get()));
+        CHECK(compare(lParam, exportsList.get(), sectionsList.get()) != 0);
+        CHECK(compare(lParam, createFile.get(), createFileA.get()) != 0);
+        for (LPCITEMIDLIST pidl : ordered) {
+            CHECK(compare(lParam, pidl, pidl) == 0);
+        }
+    }
+    // Binding goes through every level, but exports have nothing inside them.
+    ComPtr<IShellFolder> notAFolder;
+    CHECK(FAILED(f.folder->BindToObject(createFile.get(), nullptr, IID_PPV_ARGS(&notAFolder))));
+}
+
+void TestMalformedEntriesAreRejected(Fixture& f) {
+    const std::wstring kernel32 = ModulePath(GetModuleHandleW(L"kernel32.dll"));
+    auto modulePidl = Parse(f.folder.Get(), kernel32);
+    auto exportsPidl = Parse(f.folder.Get(), kernel32 + L"\\Exports");
+    auto module = BindTo(f.folder.Get(), modulePidl.get());
+    auto exports = BindTo(f.folder.Get(), exportsPidl.get());
+    CHECK(module && exports);
+    if (!module || !exports) {
+        return;
+    }
+    using ModuleContents::Kind;
+    constexpr DWORD kSignature = Pidl::kEntrySignature;
+    constexpr WORD kVersion = Pidl::kEntryVersion;
+    // The name, then what the export forwards to. Zero-padded, so the cases below can copy more than the strings.
+    const wchar_t strings[32] = L"Name\0NTDLL.Name";
+    const size_t stringBytes = sizeof(L"Name\0NTDLL.Name");
+    const size_t nameBytes = sizeof(L"Name");
+
+    auto valid = MakeRawEntry(kSignature, kVersion, Kind::Export, 0, strings, stringBytes);
+    CHECK(DisplayName(exports.Get(), AsItem(valid), SHGDN_NORMAL) == L"Name");
+    CHECK(Details(exports.Get(), AsItem(valid), L"Forwarded to") == L"NTDLL.Name");
+    // An export with only an ordinal has an empty name.
+    const wchar_t emptyStrings[2] = {};
+    auto unnamed = MakeRawEntry(kSignature, kVersion, Kind::Export, 0, emptyStrings, sizeof(emptyStrings));
+    CHECK(DisplayName(exports.Get(), AsItem(unnamed), SHGDN_NORMAL) == L"#7");
+
+    const std::vector<BYTE> malformedExports[] = {
+        MakeRawEntry(0x12345678, kVersion, Kind::Export, 0, strings, stringBytes),
+        MakeRawEntry(kSignature, kVersion + 1, Kind::Export, 0, strings, stringBytes),
+        MakeRawEntry(kSignature, kVersion, static_cast<Kind>(0), 0, strings, stringBytes),
+        MakeRawEntry(kSignature, kVersion, static_cast<Kind>(4), 0, strings, stringBytes),
+        MakeRawEntry(kSignature, kVersion, Kind::Section, 0, strings, stringBytes),      // not in this list
+        MakeRawEntry(kSignature, kVersion, Kind::Export, 0, strings, stringBytes - 2),   // no last terminator
+        MakeRawEntry(kSignature, kVersion, Kind::Export, 0, strings, nameBytes),         // one string
+        MakeRawEntry(kSignature, kVersion, Kind::Export, 0, strings, stringBytes + 1),   // odd length
+        MakeRawEntry(kSignature, kVersion, Kind::Export, 0, strings, stringBytes + 2),   // a third string
+        MakeRawEntry(kSignature, kVersion, Kind::Export, 0, strings, 0),                 // no strings
+        MakeRawItem(Pidl::kSignature, Pidl::kVersion, strings, nameBytes),               // a module
+    };
+    for (const auto& bytes : malformedExports) {
+        PCUITEMID_CHILD item = AsItem(bytes);
+        STRRET name = {};
+        SHELLDETAILS details = {};
+        SFGAOF attributes = 0;
+        CHECK(FAILED(exports->GetDisplayNameOf(item, SHGDN_NORMAL, &name)));
+        CHECK(FAILED(exports->GetDetailsOf(item, 0, &details)));
+        CHECK(FAILED(exports->GetAttributesOf(1, &item, &attributes)));
+    }
+
+    // Lists are known by number.
+    const wchar_t listName[] = L"Exports\0";
+    auto list = MakeRawEntry(kSignature, kVersion, Kind::List, 1, listName, sizeof(listName));
+    CHECK(DisplayName(module.Get(), AsItem(list), SHGDN_NORMAL) == L"Exports");
+    for (WORD number : { WORD{ 0 }, WORD{ 3 } }) {
+        auto unknown = MakeRawEntry(kSignature, kVersion, Kind::List, number, listName, sizeof(listName));
+        STRRET name = {};
+        ComPtr<IShellFolder> folder;
+        CHECK(FAILED(module->GetDisplayNameOf(AsItem(unknown), SHGDN_NORMAL, &name)));
+        CHECK(FAILED(module->BindToObject(AsItem(unknown), nullptr, IID_PPV_ARGS(&folder))));
+    }
+
+    // A truncated item ID, shorter than the header.
+    const BYTE truncated[] = { 6, 0, 'M', 'O', 'D', 'E', 0, 0 };
+    STRRET name = {};
+    CHECK(FAILED(exports->GetDisplayNameOf(reinterpret_cast<PCUITEMID_CHILD>(truncated), SHGDN_NORMAL, &name)));
 }
 
 void TestReferenceCounts(Fixture& f) {
@@ -1059,6 +1463,8 @@ void TestUnloadedModules(Fixture& f) {
     auto parsed = Parse(f.folder.Get(), parsingName);
     CHECK(parsed && f.folder->CompareIDs(SHCIDS_ALLFIELDS, parsed.get(), unloaded) == S_OK);
     CHECK(!Parse(f.folder.Get(), path));
+    // Its file is still there to open.
+    CHECK(Parse(f.folder.Get(), parsingName + L"\\Sections"));
 
     // Loaded again, right away and likely at the same address, the module is another item.
     module = LoadLibraryW(path.c_str());
@@ -1179,7 +1585,7 @@ void TestViewNotifications(Fixture& f) {
     loadNext();
     auto notifications = watcher.Collect(kExpectSome);
     for (size_t i = 1; i < loaded.size(); ++i) {
-        CHECK(HasNotification(f, notifications, SHCNE_CREATE, loaded[i].first));
+        CHECK(HasNotification(f, notifications, SHCNE_MKDIR, loaded[i].first));
     }
     CHECK(std::ranges::none_of(notifications, [](const Notification& n) { return n.event == SHCNE_UPDATEDIR; }));
 
@@ -1187,7 +1593,7 @@ void TestViewNotifications(Fixture& f) {
     const std::wstring unloadedPath = loaded.back().first;
     loaded.pop_back();
     notifications = watcher.Collect(kExpectSome);
-    CHECK(HasNotification(f, notifications, SHCNE_RENAMEITEM, unloadedPath));
+    CHECK(HasNotification(f, notifications, SHCNE_RENAMEFOLDER, unloadedPath));
 
     // Once the view is gone, module loads no longer cause notifications.
     view.Reset();
@@ -1229,6 +1635,15 @@ void TestRegistration(Fixture& f) {
         CHECK(ReadDword(scratch.get(), classKey + L"\\ShellFolder", L"Attributes") == kFolderAttributes);
         CHECK(ReadString(scratch.get(), namespaceKey, nullptr) == kModuleFolderDisplayName);
 
+        // Registering again drops values that earlier versions wrote, like this one, which hid the modules from the
+        // navigation pane.
+        const DWORD noSubfolders = FWF_NOSUBFOLDERS;
+        CHECK(RegSetKeyValueW(scratch.get(), (classKey + L"\\ShellFolder").c_str(), L"FolderValueFlags", REG_DWORD,
+            &noSubfolders, sizeof(noSubfolders)) == ERROR_SUCCESS);
+        CHECK(registerServer() == S_OK);
+        CHECK(ReadDword(scratch.get(), classKey + L"\\ShellFolder", L"FolderValueFlags") == 0xFFFFFFFF);
+        CHECK(ReadDword(scratch.get(), classKey + L"\\ShellFolder", L"Attributes") == kFolderAttributes);
+
         CHECK(unregisterServer() == S_OK);
         CHECK(!KeyExists(scratch.get(), classKey) && !KeyExists(scratch.get(), namespaceKey));
         // Nothing left to remove is not an error.
@@ -1264,6 +1679,11 @@ constexpr Test kTests[] = {
     { "PropertyKeys", TestPropertyKeys },
     { "DataObject", TestDataObject },
     { "ContextMenu", TestContextMenu },
+    { "ModuleFolders", TestModuleFolders },
+    { "Exports", TestExports },
+    { "Sections", TestSections },
+    { "NestedItems", TestNestedItems },
+    { "MalformedEntriesAreRejected", TestMalformedEntriesAreRejected },
     { "ReferenceCounts", TestReferenceCounts },
     { "Unload", TestUnload },
     { "UnloadedModules", TestUnloadedModules },

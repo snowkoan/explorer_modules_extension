@@ -1,3 +1,7 @@
 [submodule "external/wil"]
 	path = external/wil
 	url = https://github.com/microsoft/wil.git
+[submodule "external/lief"]
+	path = external/lief
+	url = https://github.com/lief-project/LIEF.git
+	shallow = true
