@@ -1,104 +1,46 @@
 #include "DllNotification.h"
 #include "Log.h"
-#include "ModuleFolder.h"
-#include "NtDll.h"
 
-#include <windows.h>
-#include <winternl.h> // For UNICODE_STRING
-#include <shlobj.h>
-#include <thread>
-#include <string>
-#include <shared_mutex>
-#include <mutex>
-
+namespace DllNotification {
 namespace {
-    std::shared_mutex g_notificationMutex;
-    PVOID g_notificationCookie = nullptr;
-    LdrRegisterDllNotification_t g_LdrRegisterDllNotification = nullptr;
-    LdrUnregisterDllNotification_t g_LdrUnregisterDllNotification = nullptr;
-    
-    void RefreshWindowThread() {
-        // CoInitialize is required for many Shell APIs, though SHChangeNotify might not strictly require it, 
-        // relying on parsing definitely does if it involves COM objects.
-        HRESULT hr = CoInitialize(nullptr);
-        
-        // Prefix with :: to ensure it parses as a CLSID/Namespace location
-        std::wstring parsingName = std::wstring(kNamespaceParentParsingName) + L"\\::" + kModuleFolderClsidString;
+struct LoaderFunctions {
+    LdrRegisterDllNotification_t registerNotification = nullptr;
+    LdrUnregisterDllNotification_t unregisterNotification = nullptr;
+};
 
-        // Notify Explorer that the contents of our folder have changed.
-        // SHCNE_UPDATEDIR indicates the contents of the folder identified by the PIDL have changed.
-        // SHCNF_PARSE_NAME is not standard, so we must parse it to a PIDL first.
-        
-        PIDLIST_ABSOLUTE pidl = nullptr;
-        SFGAOF sfgao = 0;
-        HRESULT hrParse = SHParseDisplayName(parsingName.c_str(), nullptr, &pidl, 0, &sfgao);
-        
-        if (SUCCEEDED(hrParse)) {
-            SHChangeNotify(SHCNE_UPDATEDIR, SHCNF_IDLIST, pidl, nullptr);
-            CoTaskMemFree(pidl);
-        } else {
-             Log::Write(Log::Level::Error, L"SHParseDisplayName failed for %s: 0x%08X", parsingName.c_str(), hrParse);
+const LoaderFunctions& GetLoaderFunctions() {
+    static const LoaderFunctions functions = [] {
+        LoaderFunctions result;
+        if (HMODULE ntdll = GetModuleHandleW(L"ntdll.dll")) {
+            result.registerNotification = reinterpret_cast<LdrRegisterDllNotification_t>(
+                GetProcAddress(ntdll, "LdrRegisterDllNotification"));
+            result.unregisterNotification = reinterpret_cast<LdrUnregisterDllNotification_t>(
+                GetProcAddress(ntdll, "LdrUnregisterDllNotification"));
         }
-
-        if (SUCCEEDED(hr)) {
-            CoUninitialize();
-        }
-    }
-
-    VOID CALLBACK DllNotificationCallback(
-        _In_     ULONG                       NotificationReason,
-        _In_     PCLDR_DLL_NOTIFICATION_DATA NotificationData,
-        _In_opt_ PVOID                       Context
-    ) {
-        UNREFERENCED_PARAMETER(NotificationData);
-        UNREFERENCED_PARAMETER(Context);
-
-        if (NotificationReason == LDR_DLL_NOTIFICATION_REASON_LOADED || 
-            NotificationReason == LDR_DLL_NOTIFICATION_REASON_UNLOADED) {
-            
-            // Execute the refresh on a separate thread to avoid deadlock issues 
-            // "It is unsafe for the notification callback to call functions in ANY other module other than itself."
-            std::thread t(RefreshWindowThread);
-            t.detach();
-        }
-    }
+        return result;
+    }();
+    return functions;
 }
+} // namespace
 
-void InitializeDllNotification() {
-    std::unique_lock<std::shared_mutex> lock(g_notificationMutex);
-    
-    if (g_notificationCookie != nullptr) {
-        // Already registered
-        return;
-    }
-
-    HMODULE hNtdll = GetModuleHandleW(L"ntdll.dll");
-    if (!hNtdll) {
-        Log::Write(Log::Level::Error, L"Could not get handle to ntdll.dll");
-        return;
-    }
-
-    g_LdrRegisterDllNotification = (LdrRegisterDllNotification_t)GetProcAddress(hNtdll, "LdrRegisterDllNotification");
-    g_LdrUnregisterDllNotification = (LdrUnregisterDllNotification_t)GetProcAddress(hNtdll, "LdrUnregisterDllNotification");
-
-    if (g_LdrRegisterDllNotification && g_LdrUnregisterDllNotification) {
-        NTSTATUS status = g_LdrRegisterDllNotification(0, DllNotificationCallback, nullptr, &g_notificationCookie);
-        if (status != 0) { // STATUS_SUCCESS = 0
-             Log::Write(Log::Level::Error, L"Failed to register DLL notification: 0x%x", status);
-             g_notificationCookie = nullptr;
-        } else {
-             Log::Write(Log::Level::Info, L"Registered DLL notification");
-        }
-    } else {
-        Log::Write(Log::Level::Error, L"Could not find LdrRegisterDllNotification or LdrUnregisterDllNotification in ntdll.dll");
-    }
+namespace details {
+void Unregister(void* cookie) {
+    GetLoaderFunctions().unregisterNotification(cookie);
 }
+} // namespace details
 
-void ShutdownDllNotification() {
-    std::unique_lock<std::shared_mutex> lock(g_notificationMutex);
-    if (g_notificationCookie && g_LdrUnregisterDllNotification) {
-        g_LdrUnregisterDllNotification(g_notificationCookie);
-        g_notificationCookie = nullptr;
-        Log::Write(Log::Level::Info, L"Unregistered DLL notification");
+UniqueRegistration Register(PLDR_DLL_NOTIFICATION_FUNCTION callback, void* context) {
+    const auto& functions = GetLoaderFunctions();
+    if (!functions.registerNotification || !functions.unregisterNotification) {
+        Log::Write(Log::Level::Error, L"LdrRegisterDllNotification is not available");
+        return {};
     }
+    void* cookie = nullptr;
+    NTSTATUS status = functions.registerNotification(0, callback, context, &cookie);
+    if (status != 0) { // STATUS_SUCCESS
+        Log::Write(Log::Level::Error, L"LdrRegisterDllNotification failed: 0x%08X", status);
+        return {};
+    }
+    return UniqueRegistration(cookie);
 }
+} // namespace DllNotification

@@ -4,6 +4,7 @@
 #include <string>
 #include <windows.h>
 
+// The modules of the current process: the one that hosts the folder, usually explorer.exe.
 namespace ModuleHelpers {
 
 struct ModuleInfo {
@@ -19,17 +20,16 @@ struct ImageInfo {
     std::wstring machineType;
 };
 
-/// @brief Loads modules from the specified paths if they are not already loaded.
-/// @param paths A vector of fully qualified module file paths to load.
-/// @param owner Window to own error message boxes; may be null or already destroyed.
-/// @return The number of modules successfully loaded.
-int LoadModulesIf(const std::vector<std::wstring>& paths, HWND owner);
+/// @brief Loads modules into this process, skipping those that are already loaded. They stay loaded.
+/// @param paths Fully qualified module file paths.
+/// @param owner Window to own the message about modules that could not load; may be null or already destroyed.
+void LoadModules(const std::vector<std::wstring>& paths, HWND owner);
 
-/// @brief Attempts to unload a module given its base address.
+/// @brief Tries to unload a module by calling FreeLibrary until it is gone. Pinned modules stay loaded.
 /// @param baseAddress The base address of the module to unload.
 /// @param expectedPath The module path that must currently be loaded at baseAddress; if another module
 /// is there, nothing is unloaded. This extension's own module is never unloaded.
-/// @return True if the module was successfully unloaded, false otherwise.
+/// @return True if the module was unloaded.
 bool UnloadLibrary(void* baseAddress, const std::wstring& expectedPath);
 
 /// @brief Gets detailed information about an image file. Safe to call from any thread.
@@ -39,8 +39,7 @@ bool UnloadLibrary(void* baseAddress, const std::wstring& expectedPath);
 /// @return Cached for the lifetime of this DLL; the reference stays valid until it unloads.
 const ImageInfo& GetImageInfo(const std::wstring& path, void* baseAddress);
 
-/// @brief Gets a list of currently loaded modules in the process.
-/// @return A vector of ModuleInfo structures representing the loaded modules.
+/// @brief Gets the modules currently loaded in this process.
 std::vector<ModuleInfo> GetLoadedModules();
 
 /// @brief Finds a currently loaded module by its fully qualified path.

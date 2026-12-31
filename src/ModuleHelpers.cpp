@@ -5,10 +5,10 @@
 #include <shlwapi.h>
 #include <strsafe.h>
 #include <wil/resource.h>
+#include <wil/stl.h>
+#include <wil/win32_helpers.h>
 #include <map>
 #include <utility>
-
-EXTERN_C IMAGE_DOS_HEADER __ImageBase;
 
 namespace ModuleHelpers {
 namespace {
@@ -53,61 +53,75 @@ std::wstring ReadMachineType(const std::wstring& path) {
     }
 }
 
+// Version resources keep their strings in one table per language and code page, named like "040904b0". Some
+// files don't list their tables in the translation table, so also try the common ones: US English and neutral
+// in Unicode, and US English in Windows-1252.
+std::vector<std::wstring> StringTableNames(const void* versionInfo) {
+    struct Translation {
+        WORD language;
+        WORD codePage;
+    };
+    constexpr const wchar_t* kCommonTables[] = { L"040904b0", L"000004b0", L"040904e4" };
+
+    std::vector<std::wstring> names;
+    Translation* translations = nullptr;
+    UINT bytes = 0;
+    if (VerQueryValueW(versionInfo, L"\\VarFileInfo\\Translation", reinterpret_cast<void**>(&translations), &bytes)) {
+        for (UINT i = 0; i < bytes / sizeof(Translation); ++i) {
+            wchar_t name[16] = {};
+            StringCchPrintfW(name, ARRAYSIZE(name), L"%04x%04x", translations[i].language, translations[i].codePage);
+            names.push_back(name);
+        }
+    }
+    names.insert(names.end(), std::begin(kCommonTables), std::end(kCommonTables));
+    return names;
+}
+
+std::wstring QueryVersionString(const void* versionInfo, const std::wstring& table, const wchar_t* name) {
+    const std::wstring subBlock = L"\\StringFileInfo\\" + table + L"\\" + name;
+    wchar_t* value = nullptr;
+    UINT length = 0;
+    if (!VerQueryValueW(versionInfo, subBlock.c_str(), reinterpret_cast<void**>(&value), &length) || length == 0) {
+        return {};
+    }
+    return value;
+}
+
 ImageInfo ReadImageInfo(const std::wstring& path) {
     ImageInfo info;
     info.machineType = ReadMachineType(path);
 
-    // Version Info
-    DWORD handle = 0;
-    DWORD size = GetFileVersionInfoSizeW(path.c_str(), &handle);
-    if (size > 0) {
-        std::vector<BYTE> buffer(size);
-        if (GetFileVersionInfoW(path.c_str(), handle, size, buffer.data())) {
-            struct LANGANDCODEPAGE {
-                WORD wLanguage;
-                WORD wCodePage;
-            } *lpTranslate;
-            UINT cbTranslate = 0;
-
-            if (VerQueryValueW(buffer.data(), L"\\VarFileInfo\\Translation", (LPVOID*)&lpTranslate, &cbTranslate)) {
-                 for(unsigned int i=0; i < (cbTranslate/sizeof(struct LANGANDCODEPAGE)); i++ ) {
-                     wchar_t subBlock[256];
-                     // CompanyName
-                     StringCchPrintfW(subBlock, ARRAYSIZE(subBlock),
-                        L"\\StringFileInfo\\%04x%04x\\CompanyName",
-                        lpTranslate[i].wLanguage,
-                        lpTranslate[i].wCodePage);
-                     void* bufferValue = nullptr;
-                     UINT len = 0;
-                     if (VerQueryValueW(buffer.data(), subBlock, &bufferValue, &len)) {
-                         info.companyName = static_cast<wchar_t*>(bufferValue);
-                     }
-                     
-                     // FileVersion
-                     StringCchPrintfW(subBlock, ARRAYSIZE(subBlock),
-                        L"\\StringFileInfo\\%04x%04x\\FileVersion",
-                        lpTranslate[i].wLanguage,
-                        lpTranslate[i].wCodePage);
-                     if (VerQueryValueW(buffer.data(), subBlock, &bufferValue, &len)) {
-                         info.fileVersion = static_cast<wchar_t*>(bufferValue);
-                     }
-
-                     // FileDescription
-                     StringCchPrintfW(subBlock, ARRAYSIZE(subBlock),
-                        L"\\StringFileInfo\\%04x%04x\\FileDescription",
-                        lpTranslate[i].wLanguage,
-                        lpTranslate[i].wCodePage);
-                     if (VerQueryValueW(buffer.data(), subBlock, &bufferValue, &len)) {
-                         info.description = static_cast<wchar_t*>(bufferValue);
-                     }
-                     
-                     if (!info.companyName.empty() || !info.fileVersion.empty() || !info.description.empty()) break; 
-                 }
-            }
+    DWORD unused = 0;
+    const DWORD size = GetFileVersionInfoSizeW(path.c_str(), &unused);
+    if (size == 0) {
+        return info;
+    }
+    std::vector<BYTE> versionInfo(size);
+    if (!GetFileVersionInfoW(path.c_str(), 0, size, versionInfo.data())) {
+        return info;
+    }
+    // Use the first table that has any of the strings.
+    for (const auto& table : StringTableNames(versionInfo.data())) {
+        info.companyName = QueryVersionString(versionInfo.data(), table, L"CompanyName");
+        info.fileVersion = QueryVersionString(versionInfo.data(), table, L"FileVersion");
+        info.description = QueryVersionString(versionInfo.data(), table, L"FileDescription");
+        if (!info.companyName.empty() || !info.fileVersion.empty() || !info.description.empty()) {
+            break;
         }
     }
-
     return info;
+}
+
+std::optional<ModuleInfo> GetModuleInfo(HMODULE module) {
+    ModuleInfo result = {};
+    MODULEINFO info = {};
+    if (FAILED(wil::GetModuleFileNameW(module, result.path)) ||
+        !GetModuleInformation(GetCurrentProcess(), module, &info, sizeof(info))) {
+        return std::nullopt;
+    }
+    result.baseAddress = info.lpBaseOfDll;
+    result.size = info.SizeOfImage;
+    return result;
 }
 
 // Entries are never removed, so references into the map stay valid while the DLL is loaded.
@@ -132,117 +146,88 @@ const ImageInfo& GetImageInfo(const std::wstring& path, void* baseAddress) {
     return g_imageInfoCache.try_emplace(std::move(key), std::move(info)).first->second;
 }
 
-int LoadModulesIf(const std::vector<std::wstring>& paths, HWND owner) {
-    int loadedCount = 0;
+void LoadModules(const std::vector<std::wstring>& paths, HWND owner) {
+    std::wstring failures;
     for (const auto& path : paths) {
         if (GetModuleHandleW(path.c_str())) {
-            Log::Write(Log::Level::Info, L"Module already loaded: %s", path.c_str());
+            Log::Write(Log::Level::Info, L"Already loaded: %s", path.c_str());
             continue;
         }
-
-        // We're not calling FreeLibrary on purpose.
-        // Search the module's own directory for its dependencies, but not the current directory or PATH.
-        HMODULE module = LoadLibraryExW(path.c_str(), nullptr,
-            LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_DEFAULT_DIRS);
-        if (!module) {
-            DWORD error = GetLastError();
-            Log::Write(Log::Level::Error, L"LoadLibrary failed: %s (%lu)", path.c_str(), error);
-            wchar_t message[1024] = {};
-            StringCchPrintfW(message, ARRAYSIZE(message),
-                L"LoadLibrary failed.\nPath: %s\nError: %lu", path.c_str(), error);
-            MessageBoxW(IsWindow(owner) ? owner : nullptr, message, L"Explorer Modules", MB_ICONERROR | MB_OK);
+        // Dependencies are searched for next to the module and in the system directories, not in the current
+        // directory or PATH.
+        if (LoadLibraryExW(path.c_str(), nullptr, LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_DEFAULT_DIRS)) {
+            Log::Write(Log::Level::Info, L"Loaded %s", path.c_str());
             continue;
         }
-        Log::Write(Log::Level::Info, L"LoadLibrary succeeded: %s", path.c_str());
-        loadedCount++;
+        const DWORD error = GetLastError();
+        Log::Write(Log::Level::Error, L"LoadLibraryExW failed for %s: %lu", path.c_str(), error);
+        failures += std::wstring(PathFindFileNameW(path.c_str())) + L" (error " + std::to_wstring(error) + L")\n";
     }
-    return loadedCount;
+    if (!failures.empty()) {
+        const std::wstring message = L"Could not load:\n\n" + failures;
+        MessageBoxW(IsWindow(owner) ? owner : nullptr, message.c_str(), L"Explorer Modules", MB_OK | MB_ICONERROR);
+    }
 }
 
 bool UnloadLibrary(void* baseAddress, const std::wstring& expectedPath) {
-    if (!baseAddress) return false;
-
-    // Unloading ourselves unmaps the code that is currently executing.
-    if (baseAddress == &__ImageBase) {
+    if (!baseAddress) {
+        return false;
+    }
+    // Unloading ourselves would unmap the code that is running.
+    if (baseAddress == wil::GetModuleInstanceHandle()) {
         Log::Write(Log::Level::Warn, L"UnloadLibrary: refusing to unload this extension");
         return false;
     }
-    
-    HMODULE hModule = static_cast<HMODULE>(baseAddress);
-    wchar_t path[MAX_PATH] = {};
-    if (GetModuleFileNameW(hModule, path, ARRAYSIZE(path)) == 0) {
-        Log::Write(Log::Level::Warn, L"UnloadLibrary: GetModuleFileNameW failed, cannot verify unload");
+
+    // The base address comes from a PIDL that may be stale: the module it described may have been unloaded and
+    // a different one loaded at the same address.
+    auto module = static_cast<HMODULE>(baseAddress);
+    std::wstring path;
+    if (FAILED(wil::GetModuleFileNameW(module, path)) ||
+        CompareStringOrdinal(path.c_str(), -1, expectedPath.c_str(), -1, TRUE) != CSTR_EQUAL) {
+        Log::Write(Log::Level::Warn, L"UnloadLibrary: %s is no longer loaded at %p", expectedPath.c_str(), baseAddress);
         return false;
     }
 
-    // The base address comes from a PIDL that may be stale: the module it described may have been
-    // unloaded and a different one loaded at the same address.
-    if (CompareStringOrdinal(path, -1, expectedPath.c_str(), -1, TRUE) != CSTR_EQUAL) {
-        Log::Write(Log::Level::Warn, L"UnloadLibrary: module at %p is %s, expected %s", baseAddress, path,
-            expectedPath.c_str());
-        return false;
-    }
-
-    bool unloaded = false;
-    int i = 0;
-    for (i = 0; i < 100; ++i) {
-        // Don't rely on FreeLibrary return value, just call it
-        FreeLibrary(hModule);
-        
-        // Explicitly check if the module is still loaded by name
-        if (GetModuleHandleW(path) == nullptr) {
-            unloaded = true;
-            break;
+    // Each call drops one reference. Stop as soon as the module is gone: the handle is invalid after that.
+    constexpr int kMaxCalls = 100;
+    for (int calls = 1; calls <= kMaxCalls; ++calls) {
+        FreeLibrary(module);
+        if (!GetModuleHandleW(path.c_str())) {
+            Log::Write(Log::Level::Info, L"Unloaded %s after %d FreeLibrary calls", path.c_str(), calls);
+            return true;
         }
     }
-
-    if (unloaded) {
-        Log::Write(Log::Level::Info, L"Module unloaded after %d attempts", i + 1);
-    }
-    else
-    {
-        Log::Write(Log::Level::Warn, L"Module is still loaded after %d FreeLibrary attempts", i);
-    }
-    
-    return unloaded;
+    Log::Write(Log::Level::Warn, L"%s is still loaded after %d FreeLibrary calls", path.c_str(), kMaxCalls);
+    return false;
 }
 
 std::vector<ModuleInfo> GetLoadedModules() {
-    std::vector<ModuleInfo> items;
-
-    // Initial guess
-    std::vector<HMODULE> modules(1024);
+    // Modules can load and unload between calls, so ask until the buffer is big enough, then use only what the
+    // last call filled in.
+    std::vector<HMODULE> modules(256);
     DWORD needed = 0;
-    if (!EnumProcessModules(GetCurrentProcess(), modules.data(), static_cast<DWORD>(modules.size() * sizeof(HMODULE)), &needed)) {
-        Log::Write(Log::Level::Error, L"EnumProcessModules failed: %lu", GetLastError());
-        return items;
+    for (;;) {
+        const DWORD bytes = static_cast<DWORD>(modules.size() * sizeof(HMODULE));
+        if (!EnumProcessModules(GetCurrentProcess(), modules.data(), bytes, &needed)) {
+            Log::Write(Log::Level::Error, L"EnumProcessModules failed: %lu", GetLastError());
+            return {};
+        }
+        if (needed <= bytes) {
+            break;
+        }
+        modules.resize(needed / sizeof(HMODULE));
     }
+    modules.resize(needed / sizeof(HMODULE));
 
-    DWORD count = needed / sizeof(HMODULE);
-    if (count > modules.size()) {
-        modules.resize(count);
-        // Retry with larger buffer
-        if (!EnumProcessModules(GetCurrentProcess(), modules.data(), static_cast<DWORD>(modules.size() * sizeof(HMODULE)), &needed)) {
-            Log::Write(Log::Level::Error, L"EnumProcessModules (retry) failed: %lu", GetLastError());
-            return items;
+    std::vector<ModuleInfo> items;
+    items.reserve(modules.size());
+    for (HMODULE module : modules) {
+        // Modules that unloaded since the enumeration are left out.
+        if (auto info = GetModuleInfo(module)) {
+            items.push_back(std::move(*info));
         }
     }
-
-    Log::Write(Log::Level::Info, L"Enumerating %lu modules", count);
-    for (DWORD i = 0; i < count; ++i) {
-        wchar_t path[MAX_PATH] = {};
-        if (GetModuleFileNameW(modules[i], path, ARRAYSIZE(path))) {
-            MODULEINFO info = {};
-            if (GetModuleInformation(GetCurrentProcess(), modules[i], &info, sizeof(info))) {
-                 items.push_back({path, info.lpBaseOfDll, info.SizeOfImage});
-                 Log::Write(Log::Level::Trace, L"Module: %s Base=%p Size=%u", path, info.lpBaseOfDll, info.SizeOfImage);
-            } else {
-                 items.push_back({path, modules[i], 0});
-                 Log::Write(Log::Level::Warn, L"GetModuleInformation failed for: %s", path);
-            }
-        }
-    }
-
     return items;
 }
 
@@ -252,17 +237,7 @@ std::optional<ModuleInfo> FindLoadedModule(const std::wstring& path) {
         return std::nullopt;
     }
     HMODULE module = GetModuleHandleW(path.c_str());
-    if (!module) {
-        return std::nullopt;
-    }
-
-    wchar_t loadedPath[MAX_PATH] = {};
-    MODULEINFO info = {};
-    if (!GetModuleFileNameW(module, loadedPath, ARRAYSIZE(loadedPath)) ||
-        !GetModuleInformation(GetCurrentProcess(), module, &info, sizeof(info))) {
-        return std::nullopt;
-    }
-    return ModuleInfo{loadedPath, info.lpBaseOfDll, info.SizeOfImage};
+    return module ? GetModuleInfo(module) : std::nullopt;
 }
 
 }

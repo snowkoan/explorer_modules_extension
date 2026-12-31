@@ -1,6 +1,7 @@
 #include "ModuleFolder.h"
 
 #include "EnumIDList.h"
+#include "FolderViewCallback.h"
 #include "IidNames.h"
 #include "ItemContextMenu.h"
 #include "Log.h"
@@ -8,16 +9,21 @@
 #include "ModuleHelpers.h"
 
 #include <propkey.h>
-#include <psapi.h>
+#include <propvarutil.h>
 #include <shellapi.h>
 #include <shlwapi.h>
 #include <strsafe.h>
 #include <wil/resource.h>
-#include <exception>
+#include <wil/result_macros.h>
+#include <wrl/module.h>
+#include <cstring>
+#include <memory>
 #include <thread>
 #include <vector>
 
 using Microsoft::WRL::ComPtr;
+
+CoCreatableClass(ModuleFolder);
 
 namespace {
 HRESULT MakeStrRet(const wchar_t* value, STRRET* result) {
@@ -58,6 +64,9 @@ const ModuleHelpers::ImageInfo& ImageInfoOf(PCUIDLIST_RELATIVE pidl) {
 struct ColumnDef {
     const wchar_t* title;
     SHCOLSTATEF state;
+    // Standard property the column shows, or nullptr if there is none. The view reads mapped columns through
+    // GetDetailsEx and the others through GetDetailsOf.
+    const PROPERTYKEY* key;
     std::wstring (*getText)(PCUIDLIST_RELATIVE pidl);
     // Sort order; nullptr sorts by getText.
     int (*compare)(PCUIDLIST_RELATIVE pidl1, PCUIDLIST_RELATIVE pidl2);
@@ -67,12 +76,11 @@ constexpr SHCOLSTATEF kTextColumn = SHCOLSTATE_TYPE_STR | SHCOLSTATE_ONBYDEFAULT
 // These read the image file, so the view should fetch them off the UI thread.
 constexpr SHCOLSTATEF kSlowTextColumn = kTextColumn | SHCOLSTATE_SLOW;
 
-// Column definitions table
 constexpr ColumnDef kColumns[] = {
-    { L"Name", kTextColumn, [](PCUIDLIST_RELATIVE pidl) {
+    { L"Name", kTextColumn, &PKEY_ItemNameDisplay, [](PCUIDLIST_RELATIVE pidl) {
         return std::wstring(PathFindFileNameW(Pidl::GetPath(pidl).c_str()));
     }},
-    { L"Base Address", kTextColumn, [](PCUIDLIST_RELATIVE pidl) {
+    { L"Base Address", kTextColumn, nullptr, [](PCUIDLIST_RELATIVE pidl) {
         wchar_t text[64] = {};
         StringCchPrintfW(text, ARRAYSIZE(text), L"0x%p", Pidl::GetBaseAddress(pidl));
         return std::wstring(text);
@@ -80,7 +88,7 @@ constexpr ColumnDef kColumns[] = {
         return CompareValues(reinterpret_cast<uintptr_t>(Pidl::GetBaseAddress(pidl1)),
             reinterpret_cast<uintptr_t>(Pidl::GetBaseAddress(pidl2)));
     }},
-    { L"Size", kTextColumn, [](PCUIDLIST_RELATIVE pidl) {
+    { L"Size", kTextColumn, nullptr, [](PCUIDLIST_RELATIVE pidl) {
         DWORD size = Pidl::GetSize(pidl);
         wchar_t text[64] = {};
         StringCchPrintfW(text, ARRAYSIZE(text), L"0x%X (%u)", size, size);
@@ -88,101 +96,99 @@ constexpr ColumnDef kColumns[] = {
     }, [](PCUIDLIST_RELATIVE pidl1, PCUIDLIST_RELATIVE pidl2) {
         return CompareValues(Pidl::GetSize(pidl1), Pidl::GetSize(pidl2));
     }},
-    { L"Path", kTextColumn, [](PCUIDLIST_RELATIVE pidl) {
+    { L"Path", kTextColumn, &PKEY_ItemPathDisplay, [](PCUIDLIST_RELATIVE pidl) {
         return Pidl::GetPath(pidl);
     }},
-    { L"Company", kSlowTextColumn, [](PCUIDLIST_RELATIVE pidl) {
+    { L"Company", kSlowTextColumn, &PKEY_Company, [](PCUIDLIST_RELATIVE pidl) {
         return ImageInfoOf(pidl).companyName;
     }},
-    { L"Version", kSlowTextColumn, [](PCUIDLIST_RELATIVE pidl) {
+    { L"Version", kSlowTextColumn, &PKEY_FileVersion, [](PCUIDLIST_RELATIVE pidl) {
         return ImageInfoOf(pidl).fileVersion;
     }},
-    { L"Architecture", kSlowTextColumn, [](PCUIDLIST_RELATIVE pidl) {
+    { L"Architecture", kSlowTextColumn, nullptr, [](PCUIDLIST_RELATIVE pidl) {
         return ImageInfoOf(pidl).machineType;
     }},
-    { L"Description", kSlowTextColumn, [](PCUIDLIST_RELATIVE pidl) {
+    { L"Description", kSlowTextColumn, &PKEY_FileDescription, [](PCUIDLIST_RELATIVE pidl) {
         return ImageInfoOf(pidl).description;
     }},
 };
 constexpr UINT kColumnCount = ARRAYSIZE(kColumns);
 constexpr UINT kColumnName = 0;
 
-UINT CF_SHELLIDLIST() {
-    static UINT format = RegisterClipboardFormatW(CFSTR_SHELLIDLIST);
-    return format;
-}
+// Which properties the shell shows for an item outside the columns. It asks for these lists through GetDetailsEx.
+struct PropertyList {
+    const PROPERTYKEY* key;
+    const wchar_t* value;
+};
 
-std::vector<std::wstring> ExtractDropPaths(IDataObject* dataObject) {
+constexpr PropertyList kPropertyLists[] = {
+    { &PKEY_PropList_PreviewDetails, L"prop:System.FileDescription;System.Company;System.FileVersion;System.ItemPathDisplay" },
+    { &PKEY_PropList_InfoTip, L"prop:System.FileDescription;System.Company;System.FileVersion" },
+    { &PKEY_PropList_TileInfo, L"prop:System.FileDescription;System.Company" },
+    { &PKEY_PropList_ExtendedTileInfo, L"prop:System.FileDescription;System.Company;System.FileVersion" },
+};
+
+std::vector<std::wstring> FilePathsOf(IShellItemArray* items) {
+    DWORD count = 0;
+    if (FAILED(items->GetCount(&count))) {
+        return {};
+    }
     std::vector<std::wstring> paths;
-    if (!dataObject) {
-        return paths;
-    }
-
-    FORMATETC hdropFormat = { CF_HDROP, nullptr, DVASPECT_CONTENT, -1, TYMED_HGLOBAL };
-    STGMEDIUM medium = {};
-    if (SUCCEEDED(dataObject->GetData(&hdropFormat, &medium))) {
-        HDROP drop = static_cast<HDROP>(medium.hGlobal);
-        UINT count = DragQueryFileW(drop, 0xFFFFFFFF, nullptr, 0);
-        Log::Write(Log::Level::Info, L"CF_HDROP items: %u", count);
-        for (UINT i = 0; i < count; ++i) {
-            wchar_t path[MAX_PATH] = {};
-            if (DragQueryFileW(drop, i, path, ARRAYSIZE(path))) {
-                paths.emplace_back(path);
-            }
+    for (DWORD i = 0; i < count; ++i) {
+        ComPtr<IShellItem> item;
+        wil::unique_cotaskmem_string path;
+        if (FAILED(items->GetItemAt(i, &item)) || FAILED(item->GetDisplayName(SIGDN_FILESYSPATH, path.put()))) {
+            return {};
         }
-        ReleaseStgMedium(&medium);
-        return paths;
+        paths.emplace_back(path.get());
     }
-
-    FORMATETC shellFormat = { static_cast<CLIPFORMAT>(CF_SHELLIDLIST()), nullptr, DVASPECT_CONTENT, -1, TYMED_HGLOBAL };
-    if (SUCCEEDED(dataObject->GetData(&shellFormat, &medium))) {
-        auto cida = static_cast<CIDA*>(GlobalLock(medium.hGlobal));
-        if (cida) {
-            Log::Write(Log::Level::Info, L"CFSTR_SHELLIDLIST items: %u", cida->cidl);
-            auto base = reinterpret_cast<const BYTE*>(cida);
-            auto parent = reinterpret_cast<PCIDLIST_ABSOLUTE>(base + cida->aoffset[0]);
-            for (UINT i = 0; i < cida->cidl; ++i) {
-                auto child = reinterpret_cast<PCUIDLIST_RELATIVE>(base + cida->aoffset[i + 1]);
-                PIDLIST_ABSOLUTE full = ILCombine(parent, child);
-                if (full) {
-                    wchar_t path[MAX_PATH] = {};
-                    if (SHGetPathFromIDListW(full, path)) {
-                        paths.emplace_back(path);
-                    }
-                    CoTaskMemFree(full);
-                }
-            }
-            GlobalUnlock(medium.hGlobal);
-        }
-        ReleaseStgMedium(&medium);
-    }
-
     return paths;
 }
 
-bool SupportsDropFormat(IDataObject* dataObject) {
+std::vector<std::wstring> FilePathsOfFileList(IDataObject* dataObject) {
+    FORMATETC format = { CF_HDROP, nullptr, DVASPECT_CONTENT, -1, TYMED_HGLOBAL };
+    wil::unique_stg_medium medium;
+    if (FAILED(dataObject->GetData(&format, &medium))) {
+        return {};
+    }
+    auto drop = static_cast<HDROP>(medium.hGlobal);
+    const UINT count = DragQueryFileW(drop, 0xFFFFFFFF, nullptr, 0);
+    std::vector<std::wstring> paths;
+    for (UINT i = 0; i < count; ++i) {
+        std::wstring path(DragQueryFileW(drop, i, nullptr, 0), L'\0');
+        if (path.empty() || !DragQueryFileW(drop, i, path.data(), static_cast<UINT>(path.size() + 1))) {
+            return {};
+        }
+        paths.push_back(std::move(path));
+    }
+    return paths;
+}
+
+// Paths of the dragged or pasted items, or nothing if any of them isn't a file system item. Explorer offers the
+// items as shell items and as a CF_HDROP file list; some programs offer only the file list.
+std::vector<std::wstring> FilePathsOf(IDataObject* dataObject) {
     if (!dataObject) {
-        return false;
+        return {};
     }
-    FORMATETC hdropFormat = { CF_HDROP, nullptr, DVASPECT_CONTENT, -1, TYMED_HGLOBAL };
-    if (SUCCEEDED(dataObject->QueryGetData(&hdropFormat))) {
-        return true;
+    ComPtr<IShellItemArray> items;
+    if (SUCCEEDED(SHCreateShellItemArrayFromDataObject(dataObject, IID_PPV_ARGS(&items)))) {
+        return FilePathsOf(items.Get());
     }
-    FORMATETC shellFormat = { static_cast<CLIPFORMAT>(CF_SHELLIDLIST()), nullptr, DVASPECT_CONTENT, -1, TYMED_HGLOBAL };
-    return SUCCEEDED(dataObject->QueryGetData(&shellFormat));
+    return FilePathsOfFileList(dataObject);
+}
+
+// Dropping loads the modules and leaves the files where they are, so it is a copy or a link. It is never a move:
+// after a move, the source deletes the files.
+DWORD DropEffectFor(DWORD allowedEffects) {
+    if (allowedEffects & DROPEFFECT_COPY) {
+        return DROPEFFECT_COPY;
+    }
+    if (allowedEffects & DROPEFFECT_LINK) {
+        return DROPEFFECT_LINK;
+    }
+    return DROPEFFECT_NONE;
 }
 } // namespace
-
-ModuleFolder::ModuleFolder() {
-    rootPidl_ = nullptr;
-    // Log::Write(Log::Level::Info, L"ModuleFolder constructed");
-}
-
-ModuleFolder::~ModuleFolder() {
-    if (rootPidl_) {
-        ILFree(rootPidl_);
-    }
-}
 
 IFACEMETHODIMP ModuleFolder::GetClassID(CLSID* classId) {
     if (!classId) {
@@ -193,22 +199,13 @@ IFACEMETHODIMP ModuleFolder::GetClassID(CLSID* classId) {
 }
 
 IFACEMETHODIMP ModuleFolder::Initialize(PCIDLIST_ABSOLUTE pidl) {
-
-    Log::Write(Log::Level::Trace, L"ModuleFolder::Initialize called (pidl=%p)", pidl);
-
-    if (rootPidl_) {
-        ILFree(rootPidl_);
-    }
+    rootPidl_.reset();
     if (!pidl) {
-        Log::Write(Log::Level::Warn, L"ModuleFolder::Initialize received null pidl");
-        rootPidl_ = nullptr;
+        Log::Write(Log::Level::Warn, L"Initialize: no folder PIDL");
         return S_OK;
     }
-    rootPidl_ = ILCloneFull(pidl);
-    if (!rootPidl_) {
-        Log::Write(Log::Level::Error, L"ModuleFolder::Initialize ILCloneFull failed");
-        return E_OUTOFMEMORY;
-    }
+    rootPidl_.reset(ILCloneFull(pidl));
+    RETURN_IF_NULL_ALLOC(rootPidl_);
     return S_OK;
 }
 
@@ -221,7 +218,7 @@ IFACEMETHODIMP ModuleFolder::GetCurFolder(PIDLIST_ABSOLUTE* pidl) {
         Log::Write(Log::Level::Warn, L"GetCurFolder called without root PIDL");
         return S_FALSE;
     }
-    *pidl = ILCloneFull(rootPidl_);
+    *pidl = ILCloneFull(rootPidl_.get());
     if (!*pidl) {
         Log::Write(Log::Level::Error, L"GetCurFolder: out of memory");
         return E_OUTOFMEMORY;
@@ -230,7 +227,7 @@ IFACEMETHODIMP ModuleFolder::GetCurFolder(PIDLIST_ABSOLUTE* pidl) {
 }
 
 IFACEMETHODIMP ModuleFolder::ParseDisplayName(HWND, IBindCtx*, LPWSTR displayName, ULONG* eaten,
-    PIDLIST_RELATIVE* pidl, ULONG* attributes) {
+    PIDLIST_RELATIVE* pidl, ULONG* attributes) try {
     if (!displayName || !pidl) {
         return E_INVALIDARG;
     }
@@ -242,57 +239,43 @@ IFACEMETHODIMP ModuleFolder::ParseDisplayName(HWND, IBindCtx*, LPWSTR displayNam
         Log::Write(Log::Level::Info, L"ParseDisplayName: no loaded module named %s", displayName);
         return HRESULT_FROM_WIN32(ERROR_FILE_NOT_FOUND);
     }
-    *pidl = Pidl::CreateFromPath(module->path, module->baseAddress, module->size);
-    if (!*pidl) {
-        return E_OUTOFMEMORY;
-    }
+    auto item = Pidl::Create(module->path, module->baseAddress, module->size);
+    RETURN_IF_NULL_ALLOC(item);
     if (eaten) {
         *eaten = static_cast<ULONG>(wcslen(displayName));
     }
     if (attributes) {
-        PCUITEMID_CHILD child = *pidl;
-        GetAttributesOf(1, &child, attributes);
+        PCUITEMID_CHILD child = item.get();
+        RETURN_IF_FAILED(GetAttributesOf(1, &child, attributes));
     }
+    *pidl = item.release();
     return S_OK;
-}
+} CATCH_RETURN();
 
-IFACEMETHODIMP ModuleFolder::EnumObjects(HWND, SHCONTF flags, IEnumIDList** enumIdList) {
-    Log::Write(Log::Level::Info, L"EnumObjects called (flags=0x%X)", flags);
+IFACEMETHODIMP ModuleFolder::EnumObjects(HWND, SHCONTF flags, IEnumIDList** enumIdList) try {
     if (!enumIdList) {
         return E_POINTER;
     }
     *enumIdList = nullptr;
+    // All items are files; folder-only enumerations, like the navigation pane's, get nothing.
     if (!(flags & SHCONTF_NONFOLDERS)) {
-        Log::Write(Log::Level::Info, L"EnumObjects skipped (NONFOLDERS not requested)");
         return S_FALSE;
     }
 
-    std::vector<PIDLIST_RELATIVE> items;
-    auto moduleItems = ModuleHelpers::GetLoadedModules();
-    items.reserve(moduleItems.size());
-    for (const auto& item : moduleItems) {
-        auto pidl = Pidl::CreateFromPath(item.path, item.baseAddress, item.size);
-        if (pidl) {
-            items.push_back(pidl);
+    EnumIDList::Items items;
+    for (const auto& module : ModuleHelpers::GetLoadedModules()) {
+        if (auto item = Pidl::Create(module.path, module.baseAddress, module.size)) {
+            items.push_back(std::move(item));
         }
     }
-
-    auto enumerator = Microsoft::WRL::Make<EnumIDList>(items);
-    for (auto item : items) {
-        Pidl::Free(item);
-    }
-
-    if (!enumerator) {
-        Log::Write(Log::Level::Error, L"EnumIDList allocation failed");
-        return E_OUTOFMEMORY;
-    }
+    Log::Write(Log::Level::Info, L"EnumObjects returning %zu items", items.size());
     if (items.empty()) {
-        Log::Write(Log::Level::Info, L"EnumObjects returning 0 items");
         return S_FALSE;
     }
-    Log::Write(Log::Level::Info, L"EnumObjects returning %zu items", items.size());
+    auto enumerator = Microsoft::WRL::Make<EnumIDList>(std::make_shared<const EnumIDList::Items>(std::move(items)));
+    RETURN_IF_NULL_ALLOC(enumerator);
     return enumerator.CopyTo(enumIdList);
-}
+} CATCH_RETURN();
 
 IFACEMETHODIMP ModuleFolder::BindToObject(PCUIDLIST_RELATIVE, IBindCtx*, REFIID, void** ppv) {
     if (ppv) {
@@ -308,79 +291,69 @@ IFACEMETHODIMP ModuleFolder::BindToStorage(PCUIDLIST_RELATIVE, IBindCtx*, REFIID
     return E_NOTIMPL;
 }
 
-IFACEMETHODIMP ModuleFolder::CompareIDs(LPARAM lParam, PCUIDLIST_RELATIVE pidl1, PCUIDLIST_RELATIVE pidl2) {
+IFACEMETHODIMP ModuleFolder::CompareIDs(LPARAM lParam, PCUIDLIST_RELATIVE pidl1, PCUIDLIST_RELATIVE pidl2) try {
     if (!pidl1 || !pidl2) {
         return E_INVALIDARG;
     }
-    
-    // Check if PIDLs are ours
-    bool ours1 = Pidl::IsOurPidl(pidl1);
-    bool ours2 = Pidl::IsOurPidl(pidl2);
 
-    if (ours1 && ours2) {
-        int result = 0;
-        if (lParam & SHCIDS_ALLFIELDS) {
-            // Same path but a different address or size means the module was reloaded; reporting a difference
-            // lets a refresh replace the stale item.
-            result = ComparePaths(pidl1, pidl2);
-            if (result == 0) {
-                result = CompareValues(reinterpret_cast<uintptr_t>(Pidl::GetBaseAddress(pidl1)),
-                    reinterpret_cast<uintptr_t>(Pidl::GetBaseAddress(pidl2)));
-            }
-            if (result == 0) {
-                result = CompareValues(Pidl::GetSize(pidl1), Pidl::GetSize(pidl2));
-            }
-        } else if (lParam & SHCIDS_CANONICALONLY) {
-            result = ComparePaths(pidl1, pidl2);
-        } else {
-            const UINT column = static_cast<UINT>(lParam & SHCIDS_COLUMNMASK);
-            if (column >= kColumnCount) {
-                return E_INVALIDARG;
-            }
-            const ColumnDef& def = kColumns[column];
-            result = def.compare ? def.compare(pidl1, pidl2)
-                                 : StrCmpLogicalW(def.getText(pidl1).c_str(), def.getText(pidl2).c_str());
-            if (result == 0) {
-                result = ComparePaths(pidl1, pidl2);
-            }
+    const bool ours1 = Pidl::IsOurPidl(pidl1);
+    const bool ours2 = Pidl::IsOurPidl(pidl2);
+    if (!ours1 || !ours2) {
+        // Not items of this folder, but the order must still be consistent: ours first, the others by their bytes.
+        if (ours1 != ours2) {
+            return CompareResult(ours1 ? -1 : 1);
         }
-        return CompareResult(result);
+        const USHORT cb1 = pidl1->mkid.cb;
+        const USHORT cb2 = pidl2->mkid.cb;
+        return CompareResult(cb1 != cb2 ? CompareValues(cb1, cb2) : memcmp(pidl1, pidl2, cb1));
     }
 
-    // If one is ours and one is not, they are different
-    if (ours1 != ours2) {
-        // Deterministic ordering: ours first (or last, doesn't matter much)
-        short compare = ours1 ? -1 : 1;
-        return MAKE_HRESULT(SEVERITY_SUCCESS, 0, static_cast<USHORT>(compare));
+    int result = 0;
+    if (lParam & SHCIDS_ALLFIELDS) {
+        // Same path but a different address or size means the module was reloaded; reporting a difference
+        // lets a refresh replace the stale item.
+        result = ComparePaths(pidl1, pidl2);
+        if (result == 0) {
+            result = CompareValues(reinterpret_cast<uintptr_t>(Pidl::GetBaseAddress(pidl1)),
+                reinterpret_cast<uintptr_t>(Pidl::GetBaseAddress(pidl2)));
+        }
+        if (result == 0) {
+            result = CompareValues(Pidl::GetSize(pidl1), Pidl::GetSize(pidl2));
+        }
+    } else if (lParam & SHCIDS_CANONICALONLY) {
+        result = ComparePaths(pidl1, pidl2);
+    } else {
+        const UINT column = static_cast<UINT>(lParam & SHCIDS_COLUMNMASK);
+        if (column >= kColumnCount) {
+            return E_INVALIDARG;
+        }
+        const ColumnDef& def = kColumns[column];
+        result = def.compare ? def.compare(pidl1, pidl2)
+                             : StrCmpLogicalW(def.getText(pidl1).c_str(), def.getText(pidl2).c_str());
+        if (result == 0) {
+            result = ComparePaths(pidl1, pidl2);
+        }
     }
+    return CompareResult(result);
+} CATCH_RETURN();
 
-    // Neither is ours - rely on binary comparison or defer
-    // Since we don't know structure, we can only do binary compare of the item ID
-    // Note: This relies on cb being first USHORT
-    if (pidl1->mkid.cb != pidl2->mkid.cb) {
-        short compare = (pidl1->mkid.cb < pidl2->mkid.cb) ? -1 : 1;
-        return MAKE_HRESULT(SEVERITY_SUCCESS, 0, static_cast<USHORT>(compare));
-    }
-    if (pidl1->mkid.cb < sizeof(USHORT)) {
-        // Empty ID lists: there are no abID bytes to compare.
-        return MAKE_HRESULT(SEVERITY_SUCCESS, 0, 0);
-    }
-    int result = memcmp(&pidl1->mkid.abID, &pidl2->mkid.abID, pidl1->mkid.cb - sizeof(USHORT));
-    short compare = static_cast<short>(result);
-    return MAKE_HRESULT(SEVERITY_SUCCESS, 0, static_cast<USHORT>(compare));
-}
-
-IFACEMETHODIMP ModuleFolder::CreateViewObject(HWND, REFIID riid, void** ppv) {
+IFACEMETHODIMP ModuleFolder::CreateViewObject(HWND owner, REFIID riid, void** ppv) {
     if (!ppv) {
         return E_POINTER;
     }
     *ppv = nullptr;
     if (IsEqualIID(riid, IID_IShellView)) {
         Log::Write(Log::Level::Info, L"CreateViewObject called");
+        // Without a folder PIDL there is nothing to send change notifications for.
+        ComPtr<IShellFolderViewCB> callback;
+        if (rootPidl_) {
+            RETURN_IF_FAILED(Microsoft::WRL::MakeAndInitialize<FolderViewCallback>(callback.GetAddressOf(),
+                rootPidl_.get()));
+        }
         SFV_CREATE sfv = {};
         sfv.cbSize = sizeof(sfv);
         sfv.pshf = this;
-        sfv.psfvcb = this;
+        sfv.psfvcb = callback.Get();
         HRESULT hr = SHCreateShellFolderView(&sfv, reinterpret_cast<IShellView**>(ppv));
         if (!SUCCEEDED(hr)) {
             Log::Write(Log::Level::Info, L"SHCreateShellFolderView hr=0x%08X", hr);
@@ -389,7 +362,8 @@ IFACEMETHODIMP ModuleFolder::CreateViewObject(HWND, REFIID riid, void** ppv) {
     }
     if (IsEqualIID(riid, IID_IDropTarget)) {
         Log::Write(Log::Level::Trace, L"CreateViewObject returning IDropTarget");
-        return QueryInterface(IID_PPV_ARGS(reinterpret_cast<IDropTarget**>(ppv)));
+        dropOwner_ = owner;
+        return QueryInterface(riid, ppv);
     }
     return E_NOINTERFACE;
 }
@@ -399,28 +373,37 @@ IFACEMETHODIMP ModuleFolder::GetAttributesOf(UINT cidl, PCUITEMID_CHILD_ARRAY ap
         return E_POINTER;
     }
     // Items are not streams and have no drop target of their own; dropping on a row uses the folder's.
-    SFGAOF itemAttrs = SFGAO_READONLY;
-    SFGAOF attrs = (cidl == 0 || !apidl) ? kFolderAttributes : itemAttrs;
-    if (*rgfInOut) {
-        *rgfInOut &= attrs;
-    } else {
-        *rgfInOut = attrs;
-    }
-    Log::Write(Log::Level::Trace, L"GetAttributesOf %s attrs=0x%08X", (cidl == 0 || !apidl) ? L"folder" : L"item", *rgfInOut);
+    const bool folder = cidl == 0 || !apidl;
+    const SFGAOF attributes = folder ? kFolderAttributes : SFGAO_READONLY;
+    *rgfInOut = *rgfInOut ? (*rgfInOut & attributes) : attributes;
+    Log::Write(Log::Level::Trace, L"GetAttributesOf %s attrs=0x%08X", folder ? L"folder" : L"item", *rgfInOut);
     return S_OK;
 }
 
-IFACEMETHODIMP ModuleFolder::GetUIObjectOf(HWND, UINT cidl, PCUITEMID_CHILD_ARRAY apidl,
-    REFIID riid, UINT*, void** ppv) {
+IFACEMETHODIMP ModuleFolder::GetUIObjectOf(HWND owner, UINT cidl, PCUITEMID_CHILD_ARRAY apidl,
+    REFIID riid, UINT*, void** ppv) try {
     if (!ppv) {
         return E_POINTER;
     }
     *ppv = nullptr;
-    Log::Write(Log::Level::Trace, L"GetUIObjectOf cidl=%u riid=%s", cidl, IidNames::ToString(riid).c_str());
-    if (cidl == 0 && IsEqualIID(riid, IID_IDropTarget)) {
-        return QueryInterface(IID_PPV_ARGS(reinterpret_cast<IDropTarget**>(ppv)));
+    if (cidl > 0 && !apidl) {
+        return E_INVALIDARG;
     }
-    if (cidl > 0 && (IsEqualIID(riid, IID_IContextMenu) || IsEqualIID(riid, IID_IContextMenu2) || IsEqualIID(riid, IID_IContextMenu3))) {
+    if constexpr (Log::IsEnabled(Log::Level::Trace)) {
+        Log::Write(Log::Level::Trace, L"GetUIObjectOf cidl=%u riid=%s", cidl, IidNames::ToString(riid).c_str());
+    }
+    if (cidl == 0 && IsEqualIID(riid, IID_IDropTarget)) {
+        dropOwner_ = owner;
+        return QueryInterface(riid, ppv);
+    }
+    if (cidl == 1 && IsEqualIID(riid, IID_IExtractIconW)) {
+        if (!Pidl::IsOurPidl(apidl[0])) {
+            return E_INVALIDARG;
+        }
+        // The icon of the file type, as a file system folder would show it.
+        return SHCreateFileExtractIconW(Pidl::GetPath(apidl[0]).c_str(), FILE_ATTRIBUTE_NORMAL, riid, ppv);
+    }
+    if (cidl > 0 && IsEqualIID(riid, IID_IContextMenu)) {
         std::vector<ContextMenuItemData> items;
         items.reserve(cidl);
         for (UINT i = 0; i < cidl; ++i) {
@@ -440,7 +423,7 @@ IFACEMETHODIMP ModuleFolder::GetUIObjectOf(HWND, UINT cidl, PCUITEMID_CHILD_ARRA
             Log::Write(Log::Level::Error, L"GetUIObjectOf: No valid items found");
             return E_FAIL;
         }
-        auto menu = Microsoft::WRL::Make<ItemContextMenu>(std::move(items), rootPidl_);
+        auto menu = Microsoft::WRL::Make<ItemContextMenu>(std::move(items));
         if (!menu) {
             return E_OUTOFMEMORY;
         }
@@ -449,9 +432,9 @@ IFACEMETHODIMP ModuleFolder::GetUIObjectOf(HWND, UINT cidl, PCUITEMID_CHILD_ARRA
         return hr;
     }
     return E_NOINTERFACE;
-}
+} CATCH_RETURN();
 
-IFACEMETHODIMP ModuleFolder::GetDisplayNameOf(PCUITEMID_CHILD pidl, SHGDNF flags, STRRET* name) {
+IFACEMETHODIMP ModuleFolder::GetDisplayNameOf(PCUITEMID_CHILD pidl, SHGDNF flags, STRRET* name) try {
     if (!pidl || !name) {
         return E_INVALIDARG;
     }
@@ -469,14 +452,14 @@ IFACEMETHODIMP ModuleFolder::GetDisplayNameOf(PCUITEMID_CHILD pidl, SHGDNF flags
         return MakeStrRet(path.c_str(), name);
     }
     wil::unique_cotaskmem_string folderName;
-    HRESULT hr = SHGetNameFromIDList(rootPidl_, SIGDN_DESKTOPABSOLUTEPARSING, folderName.put());
+    HRESULT hr = SHGetNameFromIDList(rootPidl_.get(), SIGDN_DESKTOPABSOLUTEPARSING, folderName.put());
     if (FAILED(hr)) {
         Log::Write(Log::Level::Error, L"GetDisplayNameOf: folder parsing name failed: 0x%08X", hr);
         return hr;
     }
     std::wstring fullName = std::wstring(folderName.get()) + L"\\" + path;
     return MakeStrRet(fullName.c_str(), name);
-}
+} CATCH_RETURN();
 
 IFACEMETHODIMP ModuleFolder::SetNameOf(HWND, PCUITEMID_CHILD, LPCWSTR, SHGDNF, PITEMID_CHILD* newPidl) {
     if (newPidl) {
@@ -514,11 +497,29 @@ IFACEMETHODIMP ModuleFolder::GetDefaultColumnState(UINT column, SHCOLSTATEF* sta
     return S_OK;
 }
 
-IFACEMETHODIMP ModuleFolder::GetDetailsEx(PCUITEMID_CHILD, const SHCOLUMNID*, VARIANT*) {
-    return E_NOTIMPL;
-}
+IFACEMETHODIMP ModuleFolder::GetDetailsEx(PCUITEMID_CHILD pidl, const SHCOLUMNID* key, VARIANT* variant) try {
+    if (!pidl || !key || !variant) {
+        return E_INVALIDARG;
+    }
+    VariantInit(variant);
+    if (!Pidl::IsOurPidl(pidl)) {
+        return E_INVALIDARG;
+    }
+    for (const auto& list : kPropertyLists) {
+        if (IsEqualPropertyKey(*key, *list.key)) {
+            return InitVariantFromString(list.value, variant);
+        }
+    }
+    for (const auto& column : kColumns) {
+        if (column.key && IsEqualPropertyKey(*key, *column.key)) {
+            auto text = column.getText(pidl);
+            return text.empty() ? S_OK : InitVariantFromString(text.c_str(), variant);
+        }
+    }
+    return E_INVALIDARG;
+} CATCH_RETURN();
 
-IFACEMETHODIMP ModuleFolder::GetDetailsOf(PCUITEMID_CHILD pidl, UINT column, SHELLDETAILS* details) {
+IFACEMETHODIMP ModuleFolder::GetDetailsOf(PCUITEMID_CHILD pidl, UINT column, SHELLDETAILS* details) try {
     if (!details) {
         return E_POINTER;
     }
@@ -541,136 +542,69 @@ IFACEMETHODIMP ModuleFolder::GetDetailsOf(PCUITEMID_CHILD pidl, UINT column, SHE
     }
 
     return MakeStrRet(kColumns[column].getText(pidl).c_str(), &details->str);
-}
+} CATCH_RETURN();
 
-IFACEMETHODIMP ModuleFolder::MapColumnToSCID(UINT column, SHCOLUMNID* pscid) {
-    UNREFERENCED_PARAMETER(column);
-    UNREFERENCED_PARAMETER(pscid);
-    // Mapping columns to property keys makes Explorer read them through GetDetailsEx, which is not
-    // implemented, so the columns come out empty. E_NOTIMPL makes it fall back to GetDetailsOf.
-    return E_NOTIMPL;
-}
-
-IFACEMETHODIMP ModuleFolder::DragEnter(IDataObject* dataObject, DWORD keyState, POINTL, DWORD* effect) {
-    if (!effect) {
+IFACEMETHODIMP ModuleFolder::MapColumnToSCID(UINT column, SHCOLUMNID* key) {
+    if (!key) {
         return E_POINTER;
     }
-    DWORD inputEffect = *effect;
-    canDrop_ = SupportsDropFormat(dataObject);
-    if (canDrop_) {
-        // Prefer Copy, then Link, then Move (if necessary, but treat as Copy or similar?)
-        // Strictly speaking we should only accept what we do. We do "LoadLibrary". This is like "Opening" or "Copying".
-        // It is NOT a move (we don't delete source).
-        if (*effect & DROPEFFECT_COPY) {
-            *effect = DROPEFFECT_COPY;
-        } else if (*effect & DROPEFFECT_LINK) {
-            *effect = DROPEFFECT_LINK;
-        } else if (*effect & DROPEFFECT_MOVE) {
-            // Some operations (like Cut) might only offer MOVE.
-            // If we accept MOVE, the source might delete the file.
-            // For safety, we should probably stick to COPY/LINK.
-            // If the user *really* Cut, maybe we should just allow Copy semantics if possible?
-            // But we can't force source to Copy if it only offers Move.
-            // Let's stick to COPY/LINK. If User Cut, it won't be supported. This is safer.
-             // *effect = DROPEFFECT_MOVE; 
-             *effect = DROPEFFECT_NONE;
-             canDrop_ = false;
-        } else {
-            *effect = DROPEFFECT_NONE;
-            canDrop_ = false;
-        }
-    } else {
-        *effect = DROPEFFECT_NONE;
+    if (column >= kColumnCount) {
+        return E_INVALIDARG;
     }
-    Log::Write(Log::Level::Trace, L"DragEnter: %s (In: 0x%X, Out: 0x%X, Key: 0x%X)", canDrop_ ? L"accepted" : L"rejected", inputEffect, *effect, keyState);    
+    if (!kColumns[column].key) {
+        return E_NOTIMPL;
+    }
+    *key = *kColumns[column].key;
     return S_OK;
 }
 
-IFACEMETHODIMP ModuleFolder::DragOver(DWORD keyState, POINTL, DWORD* effect) {
+IFACEMETHODIMP ModuleFolder::DragEnter(IDataObject* dataObject, DWORD, POINTL, DWORD* effect) try {
     if (!effect) {
         return E_POINTER;
     }
-    UNREFERENCED_PARAMETER(keyState);
-    DWORD input = *effect;
-    if (canDrop_) {
-        // Apply same logic as DragEnter to maintain consistency
-        if (*effect & DROPEFFECT_COPY) {
-            *effect = DROPEFFECT_COPY;
-        } else if (*effect & DROPEFFECT_LINK) {
-            *effect = DROPEFFECT_LINK;
-        } else {
-            *effect = DROPEFFECT_NONE;
-        }
-    } else {
-        *effect = DROPEFFECT_NONE;
+    canDrop_ = !FilePathsOf(dataObject).empty();
+    *effect = canDrop_ ? DropEffectFor(*effect) : DROPEFFECT_NONE;
+    Log::Write(Log::Level::Trace, L"DragEnter: effect 0x%X", *effect);
+    return S_OK;
+} CATCH_RETURN();
+
+IFACEMETHODIMP ModuleFolder::DragOver(DWORD, POINTL, DWORD* effect) {
+    if (!effect) {
+        return E_POINTER;
     }
-    // Reduce logspam by checking if effect changed or if it's the first log?
-    // We can't really trace every DragOver easily without spam.
-    // But since user says "Paste does not work", we want to see if DragOver is called.
-    static DWORD lastInput = 0xFFFFFFFF;
-    static DWORD lastOutput = 0xFFFFFFFF;
-    if (input != lastInput || *effect != lastOutput) {
-         Log::Write(Log::Level::Trace, L"DragOver: In: 0x%X, Out: 0x%X", input, *effect);
-         lastInput = input;
-         lastOutput = *effect;
-    }
+    *effect = canDrop_ ? DropEffectFor(*effect) : DROPEFFECT_NONE;
     return S_OK;
 }
 
 IFACEMETHODIMP ModuleFolder::DragLeave() {
     canDrop_ = false;
-    Log::Write(Log::Level::Trace, L"DragLeave");
     return S_OK;
 }
 
-IFACEMETHODIMP ModuleFolder::Drop(IDataObject* dataObject, DWORD, POINTL, DWORD* effect) {
-    if (effect) {
-        if (*effect & DROPEFFECT_COPY) {
-            *effect = DROPEFFECT_COPY;
-        } else if (*effect & DROPEFFECT_LINK) {
-            *effect = DROPEFFECT_LINK;
-        } else {
-            *effect = DROPEFFECT_NONE;
-        }
+IFACEMETHODIMP ModuleFolder::Drop(IDataObject* dataObject, DWORD, POINTL, DWORD* effect) try {
+    if (!effect) {
+        return E_POINTER;
     }
     canDrop_ = false;
-
-    auto paths = ExtractDropPaths(dataObject);
+    *effect = DropEffectFor(*effect);
+    auto paths = *effect != DROPEFFECT_NONE ? FilePathsOf(dataObject) : std::vector<std::wstring>();
     Log::Write(Log::Level::Info, L"Drop received %zu paths", paths.size());
     if (paths.empty()) {
+        *effect = DROPEFFECT_NONE;
         return S_OK;
     }
 
     // The drag source is blocked in DoDragDrop until Drop returns, and LoadLibrary runs each module's
     // DllMain, so load on a worker thread. The worker gets copies of what it needs and never touches this
-    // object. std::thread keeps this DLL loaded until the thread exits: the UCRT pins the module that owns
-    // the thread procedure.
-    Pidl::UniqueAbsolute folderPidl(rootPidl_ ? ILCloneFull(rootPidl_) : nullptr);
-    try {
-        std::thread([paths = std::move(paths), owner = viewWindow_, folderPidl = std::move(folderPidl)] {
-            int loaded = ModuleHelpers::LoadModulesIf(paths, owner);
-            if (loaded > 0 && folderPidl) {
-                SHChangeNotify(SHCNE_UPDATEDIR, SHCNF_IDLIST, folderPidl.get(), nullptr);
-            }
-        }).detach();
-    } catch (const std::exception&) {
-        Log::Write(Log::Level::Error, L"Drop: could not start the loader thread");
-        if (effect) {
-            *effect = DROPEFFECT_NONE;
-        }
-        return E_FAIL;
-    }
+    // object; the view refreshes itself when the modules load. std::thread keeps this DLL loaded until the
+    // thread exits: the UCRT pins the module that owns the thread procedure.
+    std::thread([paths = std::move(paths), owner = dropOwner_] {
+        try {
+            ModuleHelpers::LoadModules(paths, owner);
+        } CATCH_LOG();
+    }).detach();
     return S_OK;
-}
-
-IFACEMETHODIMP ModuleFolder::MessageSFVCB(UINT msg, WPARAM wParam, LPARAM lParam) {
-    UNREFERENCED_PARAMETER(lParam);
-
-    if (msg == SFVM_WINDOWCREATED) {
-        viewWindow_ = reinterpret_cast<HWND>(wParam);
-        return S_OK;
-    }
-
-    // Return E_NOTIMPL to let the default view handler process messages
-    return E_NOTIMPL;
+} catch (...) {
+    *effect = DROPEFFECT_NONE;
+    RETURN_CAUGHT_EXCEPTION();
 }

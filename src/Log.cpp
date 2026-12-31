@@ -23,12 +23,8 @@ const wchar_t* LevelToString(Level level) {
 }
 } // namespace
 
+namespace details {
 void Write(Level level, const wchar_t* format, ...) {
-    // Compile-time log level check
-    if (level > kMaxLogLevel) {
-        return;
-    }
-
     if (!format) {
         return;
     }
@@ -43,4 +39,5 @@ void Write(Level level, const wchar_t* format, ...) {
     StringCchPrintfW(output, ARRAYSIZE(output), L"[ExplorerModules][%s] %s\n", LevelToString(level), message);
     OutputDebugStringW(output);
 }
+} // namespace details
 } // namespace Log

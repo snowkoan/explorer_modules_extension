@@ -3,7 +3,7 @@
 #include <objbase.h>
 #include <shlobj.h>
 #include <strsafe.h>
-#include <ModuleFolder.h>
+#include "ModuleFolder.h"
 
 namespace IidNames {
 namespace {

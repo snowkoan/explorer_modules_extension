@@ -1,53 +1,36 @@
 #include "EnumIDList.h"
 
-#include "Log.h"
+#include <algorithm>
 
-#include "Pidl.h"
-
-EnumIDList::EnumIDList(const std::vector<PIDLIST_RELATIVE>& items) {
-    items_.reserve(items.size());
-    for (auto item : items) {
-        auto clone = Pidl::Clone(item);
-        if (!clone) {
-            Log::Write(Log::Level::Error, L"EnumIDList failed to clone PIDL");
-            continue;
-        }
-        items_.push_back(clone);
-    }
-}
-
-EnumIDList::~EnumIDList() {
-    for (auto item : items_) {
-        Pidl::Free(item);
-    }
+EnumIDList::EnumIDList(std::shared_ptr<const Items> items, ULONG index)
+    : items_(std::move(items)), index_(index) {
 }
 
 IFACEMETHODIMP EnumIDList::Next(ULONG celt, PITEMID_CHILD* rgelt, ULONG* fetched) {
-    if (!rgelt) {
+    if (!rgelt || (celt > 1 && !fetched)) {
         return E_POINTER;
     }
-
     ULONG copied = 0;
-    while (copied < celt && index_ < items_.size()) {
-        rgelt[copied] = Pidl::Clone(items_[index_]);
+    for (; copied < celt && index_ < items_->size(); ++copied, ++index_) {
+        // The caller owns what it gets.
+        rgelt[copied] = ILCloneChild((*items_)[index_].get());
         if (!rgelt[copied]) {
-            Log::Write(Log::Level::Error, L"EnumIDList::Next failed to clone PIDL");
             break;
         }
-        ++copied;
-        ++index_;
     }
-
     if (fetched) {
         *fetched = copied;
     }
-
-    return (copied == celt) ? S_OK : S_FALSE;
+    if (copied == 0 && celt > 0 && index_ < items_->size()) {
+        return E_OUTOFMEMORY;
+    }
+    return copied == celt ? S_OK : S_FALSE;
 }
 
 IFACEMETHODIMP EnumIDList::Skip(ULONG celt) {
-    index_ = (index_ + celt > items_.size()) ? static_cast<ULONG>(items_.size()) : index_ + celt;
-    return (index_ < items_.size()) ? S_OK : S_FALSE;
+    const ULONG skipped = std::min(celt, static_cast<ULONG>(items_->size()) - index_);
+    index_ += skipped;
+    return skipped == celt ? S_OK : S_FALSE;
 }
 
 IFACEMETHODIMP EnumIDList::Reset() {
@@ -59,10 +42,10 @@ IFACEMETHODIMP EnumIDList::Clone(IEnumIDList** ppenum) {
     if (!ppenum) {
         return E_POINTER;
     }
-    auto clone = Microsoft::WRL::Make<EnumIDList>(items_);
+    *ppenum = nullptr;
+    auto clone = Microsoft::WRL::Make<EnumIDList>(items_, index_);
     if (!clone) {
         return E_OUTOFMEMORY;
     }
-    clone->index_ = index_;
     return clone.CopyTo(ppenum);
 }
