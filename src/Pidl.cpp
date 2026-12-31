@@ -8,6 +8,8 @@
 namespace Pidl {
 namespace {
 
+constexpr size_t kHeaderSize = sizeof(USHORT) + sizeof(PidlData);
+
 // Helper to get pointer to the PidlData struct from a PIDL
 const PidlData* GetData(PCUIDLIST_RELATIVE pidl) {
     if (!pidl) return nullptr;
@@ -67,6 +69,7 @@ PIDLIST_RELATIVE CreateFromPath(const std::wstring& path, void* baseAddress, DWO
     auto data = reinterpret_cast<PidlData*>(bytes + sizeof(USHORT));
     
     data->signature = kSignature;
+    data->version = kVersion;
     data->baseAddress = reinterpret_cast<UINT64>(baseAddress);
     data->size = size;
     
@@ -104,12 +107,22 @@ void Free(PIDLIST_RELATIVE pidl) {
 }
 
 bool IsOurPidl(PCUIDLIST_RELATIVE pidl) {
-    if (!pidl || pidl->mkid.cb < sizeof(USHORT) + sizeof(PidlData)) {
+    if (!pidl || pidl->mkid.cb < kHeaderSize + sizeof(wchar_t)) {
         return false;
     }
     
     const PidlData* data = GetData(pidl);
-    return data->signature == kSignature;
+    if (data->signature != kSignature || data->version != kVersion) {
+        return false;
+    }
+
+    // PIDLs also come from persisted state and other processes, so the path must be terminated
+    // within cb before anything reads it as a string.
+    const size_t pathBytes = pidl->mkid.cb - kHeaderSize;
+    if (pathBytes % sizeof(wchar_t) != 0) {
+        return false;
+    }
+    return GetPathStart(pidl)[pathBytes / sizeof(wchar_t) - 1] == L'\0';
 }
 
 PCUIDLIST_RELATIVE GetOurItem(PCUIDLIST_RELATIVE pidl) {

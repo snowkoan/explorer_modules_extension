@@ -162,6 +162,12 @@ ModuleFolder::ModuleFolder() {
     // Log::Write(Log::Level::Info, L"ModuleFolder constructed");
 }
 
+ModuleFolder::~ModuleFolder() {
+    if (rootPidl_) {
+        ILFree(rootPidl_);
+    }
+}
+
 IFACEMETHODIMP ModuleFolder::GetClassID(CLSID* classId) {
     if (!classId) {
         return E_POINTER;
@@ -340,6 +346,10 @@ IFACEMETHODIMP ModuleFolder::CompareIDs(LPARAM lParam, PCUIDLIST_RELATIVE pidl1,
     if (pidl1->mkid.cb != pidl2->mkid.cb) {
         short compare = (pidl1->mkid.cb < pidl2->mkid.cb) ? -1 : 1;
         return MAKE_HRESULT(SEVERITY_SUCCESS, 0, static_cast<USHORT>(compare));
+    }
+    if (pidl1->mkid.cb < sizeof(USHORT)) {
+        // Empty ID lists: there are no abID bytes to compare.
+        return MAKE_HRESULT(SEVERITY_SUCCESS, 0, 0);
     }
     int result = memcmp(&pidl1->mkid.abID, &pidl2->mkid.abID, pidl1->mkid.cb - sizeof(USHORT));
     short compare = static_cast<short>(result);

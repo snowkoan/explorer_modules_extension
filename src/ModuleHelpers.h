@@ -25,8 +25,10 @@ int LoadModulesIf(const std::vector<std::wstring>& paths);
 
 /// @brief Attempts to unload a module given its base address.
 /// @param baseAddress The base address of the module to unload.
+/// @param expectedPath The module path that must currently be loaded at baseAddress; if another module
+/// is there, nothing is unloaded. This extension's own module is never unloaded.
 /// @return True if the module was successfully unloaded, false otherwise.
-bool UnloadLibrary(void* baseAddress);
+bool UnloadLibrary(void* baseAddress, const std::wstring& expectedPath);
 
 /// @brief Gets detailed information about an image file.
 /// @param path The full path to the image file.

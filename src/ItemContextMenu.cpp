@@ -81,7 +81,7 @@ IFACEMETHODIMP ItemContextMenu::InvokeCommand(LPCMINVOKECOMMANDINFO info) {
         for (const auto& item : items_) {
             if (item.baseAddress) {
                 Log::Write(Log::Level::Info, L"Unloading module at %p: %s", item.baseAddress, item.path.c_str());
-                if (ModuleHelpers::UnloadLibrary(item.baseAddress)) {
+                if (ModuleHelpers::UnloadLibrary(item.baseAddress, item.path)) {
                         refresh = true;
                 }
             }

@@ -12,7 +12,7 @@ Windows Explorer namespace extension (COM in-proc server DLL) that adds a virtua
 | **Shell folder** | `src/ModuleFolder.{h,cpp}` | Core class implementing `IShellFolder2`, `IPersistFolder2`, `IDropTarget`, `IShellFolderViewCB`. Handles enumeration, columns, context menus, and drag-drop. |
 | **Item enumeration** | `src/EnumIDList.{h,cpp}` | `IEnumIDList` implementation returned by `EnumObjects`. Deep-clones PIDLs. |
 | **Context Menu** | `src/ItemContextMenu.{h,cpp}` | Implementation of `IContextMenu` family for right-click operations (Explore, Properties, Unload, Copy Path). |
-| **Custom PIDLs** | `src/Pidl.{h,cpp}` | Packed binary format (`'MODL'` signature) embedding module path, base address, and size. LE layout is `[cb][signature][baseAddress][size][path]`. Structure definition is in `Pidl.h`. |
+| **Custom PIDLs** | `src/Pidl.{h,cpp}` | Packed binary format (`'MODL'` signature) embedding module path, base address, and size. LE layout is `[cb][signature][version][baseAddress][size][path]`. Structure definition is in `Pidl.h`. |
 | **Module inspection** | `src/ModuleHelpers.{h,cpp}` | Business logic: `GetLoadedModules()`, `GetImageInfo()` (PE headers + version resources), `LoadModulesIf()`, `UnloadLibrary()`. |
 | **DLL notifications** | `src/DllNotification.{h,cpp}`, `src/NtDll.h` | Uses undocumented `LdrRegisterDllNotification` (ntdll) to auto-refresh the folder view when modules load/unload. `NtDll.h` contains the NT type definitions. |
 | **Diagnostics** | `src/Log.{h,cpp}`, `src/IidNames.{h,cpp}` | `OutputDebugStringW`-based logging with compile-time level filter (`kMaxLogLevel`). IID-to-name lookup for debug output. |
@@ -41,7 +41,7 @@ cmake --build build --config Debug
 - **HRESULT everywhere:** Every COM method returns `HRESULT`. Log failures with `Log::Write` before returning.
 - **RAII:** Use RAII wrappers for handles (see `ScopedKey` in `dllmain.cpp`). PIDLs are managed via `Pidl::Clone`/`Pidl::Free` pairs.
 - **Anonymous namespaces:** Internal-linkage helpers and constants go in anonymous namespaces, not `static`.
-- **PIDL format:** Items are identified by custom PIDLs with a `0x4C444F4D` (`MODL`) signature. Always validate with `Pidl::IsOurPidl()` before accessing data. Layout: `[cb][signature][baseAddress][size][path]`.
+- **PIDL format:** Items are identified by custom PIDLs with a `0x4C444F4D` (`MODL`) signature. Always validate with `Pidl::IsOurPidl()` before accessing data; it also checks the version and that the path is NUL-terminated within `cb`. Layout: `[cb][signature][version][baseAddress][size][path]`. Bump `Pidl::kVersion` when the layout changes.
 - **Logging:** Use `Log::Write(Log::Level::X, L"format", ...)`. Levels: `Critical`, `Error`, `Warn`, `Info`, `Trace`. Trace is compiled out by default.
 - **String constants:** Use `constexpr wchar_t kName[]` with `k`-prefix naming for constants.
 

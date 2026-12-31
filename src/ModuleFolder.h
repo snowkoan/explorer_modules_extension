@@ -29,6 +29,7 @@ class ModuleFolder final
         IDropTarget> {
 public:
     ModuleFolder();
+    ~ModuleFolder();
 
     // IPersist
     IFACEMETHODIMP GetClassID(CLSID* classId) override;

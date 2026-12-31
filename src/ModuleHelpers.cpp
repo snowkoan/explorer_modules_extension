@@ -4,6 +4,8 @@
 #include <psapi.h>
 #include <strsafe.h>
 
+EXTERN_C IMAGE_DOS_HEADER __ImageBase;
+
 namespace ModuleHelpers {
 
 ImageInfo GetImageInfo(const std::wstring& path) {
@@ -128,13 +130,27 @@ int LoadModulesIf(const std::vector<std::wstring>& paths) {
     return loadedCount;
 }
 
-bool UnloadLibrary(void* baseAddress) {
+bool UnloadLibrary(void* baseAddress, const std::wstring& expectedPath) {
     if (!baseAddress) return false;
+
+    // Unloading ourselves unmaps the code that is currently executing.
+    if (baseAddress == &__ImageBase) {
+        Log::Write(Log::Level::Warn, L"UnloadLibrary: refusing to unload this extension");
+        return false;
+    }
     
     HMODULE hModule = static_cast<HMODULE>(baseAddress);
     wchar_t path[MAX_PATH] = {};
     if (GetModuleFileNameW(hModule, path, ARRAYSIZE(path)) == 0) {
         Log::Write(Log::Level::Warn, L"UnloadLibrary: GetModuleFileNameW failed, cannot verify unload");
+        return false;
+    }
+
+    // The base address comes from a PIDL that may be stale: the module it described may have been
+    // unloaded and a different one loaded at the same address.
+    if (CompareStringOrdinal(path, -1, expectedPath.c_str(), -1, TRUE) != CSTR_EQUAL) {
+        Log::Write(Log::Level::Warn, L"UnloadLibrary: module at %p is %s, expected %s", baseAddress, path,
+            expectedPath.c_str());
         return false;
     }
 
