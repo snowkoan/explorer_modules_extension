@@ -4,9 +4,12 @@
 #include "FolderViewCallback.h"
 #include "IidNames.h"
 #include "ItemContextMenu.h"
+#include "Loader.h"
 #include "Log.h"
-#include "Pidl.h"
 #include "ModuleHelpers.h"
+#include "ModuleHistory.h"
+#include "ModuleIcon.h"
+#include "Pidl.h"
 
 #include <propkey.h>
 #include <propvarutil.h>
@@ -15,9 +18,12 @@
 #include <strsafe.h>
 #include <wil/resource.h>
 #include <wil/result_macros.h>
+#include <wil/win32_helpers.h>
 #include <wrl/module.h>
+#include <algorithm>
 #include <cstring>
 #include <memory>
+#include <set>
 #include <thread>
 #include <vector>
 
@@ -45,11 +51,24 @@ int CompareValues(T a, T b) {
     return (a > b) - (a < b);
 }
 
-// Identity of an item: module paths are unique among loaded modules, file names are not.
 int ComparePaths(PCUIDLIST_RELATIVE pidl1, PCUIDLIST_RELATIVE pidl2) {
     auto path1 = Pidl::GetPath(pidl1);
     auto path2 = Pidl::GetPath(pidl2);
     return CompareStringOrdinal(path1.c_str(), -1, path2.c_str(), -1, TRUE) - CSTR_EQUAL;
+}
+
+// Identity of an item: one load of a module. Paths are unique among loaded modules, but an unloaded module can be
+// listed next to a later load of it, usually at the same address.
+int CompareLoads(PCUIDLIST_RELATIVE pidl1, PCUIDLIST_RELATIVE pidl2) {
+    int result = ComparePaths(pidl1, pidl2);
+    if (result == 0) {
+        result = CompareValues(Pidl::GetLoadTime(pidl1), Pidl::GetLoadTime(pidl2));
+    }
+    if (result == 0) {
+        result = CompareValues(reinterpret_cast<uintptr_t>(Pidl::GetBaseAddress(pidl1)),
+            reinterpret_cast<uintptr_t>(Pidl::GetBaseAddress(pidl2)));
+    }
+    return result;
 }
 
 // CompareIDs returns the sign of the comparison in the HRESULT code.
@@ -61,9 +80,89 @@ const ModuleHelpers::ImageInfo& ImageInfoOf(PCUIDLIST_RELATIVE pidl) {
     return ModuleHelpers::GetImageInfo(Pidl::GetPath(pidl), Pidl::GetBaseAddress(pidl));
 }
 
+// What is known about the load that an item shows. While the module is loaded, this comes from the loader's record
+// of it; after it unloaded, from what ModuleHistory recorded when it did.
+struct LoadState {
+    Loader::LoadReason reason = Loader::LoadReason::Unknown;
+    std::wstring loadedBy;
+    // Only while the module is loaded.
+    std::optional<Loader::Record> record;
+};
+
+LoadState LoadStateOf(PCUIDLIST_RELATIVE pidl) {
+    void* baseAddress = Pidl::GetBaseAddress(pidl);
+    const UINT64 loadTime = Pidl::GetLoadTime(pidl);
+    if (!Pidl::GetUnloadTime(pidl)) {
+        // The load time tells whether the module at the address is still this load, not a later one.
+        if (auto record = Loader::Read(baseAddress);
+            record && ModuleHistory::LoadTimeOf(baseAddress, *record) == loadTime) {
+            return { record->reason, ModuleHistory::LoadedBy(baseAddress, *record), record };
+        }
+    }
+    if (auto unloaded = ModuleHistory::FindUnloaded(baseAddress, loadTime)) {
+        return { unloaded->reason, std::move(unloaded->loadedBy) };
+    }
+    return {};
+}
+
+std::wstring TimeText(UINT64 time) {
+    const FILETIME fileTime = wil::filetime::from_int64(time);
+    SYSTEMTIME utc = {};
+    SYSTEMTIME local = {};
+    wchar_t date[64] = {};
+    wchar_t clock[64] = {};
+    if (time == 0 || !FileTimeToSystemTime(&fileTime, &utc) || !SystemTimeToTzSpecificLocalTime(nullptr, &utc, &local) ||
+        !GetDateFormatEx(LOCALE_NAME_USER_DEFAULT, DATE_SHORTDATE, &local, nullptr, date, ARRAYSIZE(date), nullptr) ||
+        !GetTimeFormatEx(LOCALE_NAME_USER_DEFAULT, 0, &local, nullptr, clock, ARRAYSIZE(clock))) {
+        return {};
+    }
+    return std::wstring(date) + L" " + clock;
+}
+
+std::wstring LoadReasonText(PCUIDLIST_RELATIVE pidl) {
+    using enum Loader::LoadReason;
+    // The loader records the executable as loaded dynamically.
+    if (Pidl::GetBaseAddress(pidl) == GetModuleHandleW(nullptr)) {
+        return L"Process executable";
+    }
+    switch (LoadStateOf(pidl).reason) {
+    case StaticImport: return L"Static import";
+    case StaticForwarder: return L"Forwarded export";
+    case DynamicForwarder: return L"Forwarded export (GetProcAddress)";
+    case DelayLoad: return L"Delay load";
+    case Dynamic: return L"LoadLibrary";
+    case AsImage: return L"Image resource";
+    case AsData: return L"Data file";
+    case Enclave: return L"Enclave";
+    case EnclaveDependency: return L"Enclave import";
+    case HotPatch: return L"Hot patch";
+    default: return {};
+    }
+}
+
+// The references FreeLibrary would release, for sorting: none for unloaded modules, the most for pinned ones.
+long long ReferenceCountOf(PCUIDLIST_RELATIVE pidl) {
+    const auto record = LoadStateOf(pidl).record;
+    if (!record) {
+        return -1;
+    }
+    return record->IsPinned() ? LLONG_MAX : record->loadCount;
+}
+
+std::wstring SignedByText(PCUIDLIST_RELATIVE pidl) {
+    const auto& signature = ModuleHelpers::GetSignature(Pidl::GetPath(pidl), Pidl::GetBaseAddress(pidl));
+    switch (signature.status) {
+    case Signature::Status::Signed: return signature.signer.empty() ? L"Signed" : signature.signer;
+    case Signature::Status::NotSigned: return L"Not signed";
+    default: return L"Invalid signature";
+    }
+}
+
 struct ColumnDef {
     const wchar_t* title;
     SHCOLSTATEF state;
+    // Default width, in average characters.
+    int width;
     // Standard property the column shows, or nullptr if there is none. The view reads mapped columns through
     // GetDetailsEx and the others through GetDetailsOf.
     const PROPERTYKEY* key;
@@ -75,12 +174,39 @@ struct ColumnDef {
 constexpr SHCOLSTATEF kTextColumn = SHCOLSTATE_TYPE_STR | SHCOLSTATE_ONBYDEFAULT;
 // These read the image file, so the view should fetch them off the UI thread.
 constexpr SHCOLSTATEF kSlowTextColumn = kTextColumn | SHCOLSTATE_SLOW;
+// Not shown until the user adds them to the view.
+constexpr SHCOLSTATEF kOptionalTextColumn = SHCOLSTATE_TYPE_STR;
+constexpr SHCOLSTATEF kOptionalSlowTextColumn = kOptionalTextColumn | SHCOLSTATE_SLOW;
 
 constexpr ColumnDef kColumns[] = {
-    { L"Name", kTextColumn, &PKEY_ItemNameDisplay, [](PCUIDLIST_RELATIVE pidl) {
+    { L"Name", kTextColumn, 24, &PKEY_ItemNameDisplay, [](PCUIDLIST_RELATIVE pidl) {
         return std::wstring(PathFindFileNameW(Pidl::GetPath(pidl).c_str()));
     }},
-    { L"Base Address", kTextColumn, nullptr, [](PCUIDLIST_RELATIVE pidl) {
+    { L"Loaded", kTextColumn, 20, nullptr, [](PCUIDLIST_RELATIVE pidl) {
+        return TimeText(Pidl::GetLoadTime(pidl));
+    }, [](PCUIDLIST_RELATIVE pidl1, PCUIDLIST_RELATIVE pidl2) {
+        return CompareValues(Pidl::GetLoadTime(pidl1), Pidl::GetLoadTime(pidl2));
+    }},
+    { L"Unloaded", kTextColumn, 20, nullptr, [](PCUIDLIST_RELATIVE pidl) {
+        return TimeText(Pidl::GetUnloadTime(pidl));
+    }, [](PCUIDLIST_RELATIVE pidl1, PCUIDLIST_RELATIVE pidl2) {
+        return CompareValues(Pidl::GetUnloadTime(pidl1), Pidl::GetUnloadTime(pidl2));
+    }},
+    { L"Load reason", kTextColumn, 16, nullptr, LoadReasonText },
+    { L"Loaded by", kTextColumn, 40, nullptr, [](PCUIDLIST_RELATIVE pidl) {
+        return LoadStateOf(pidl).loadedBy;
+    }},
+    { L"Signed by", kSlowTextColumn, 24, nullptr, SignedByText },
+    { L"References", kTextColumn, 10, nullptr, [](PCUIDLIST_RELATIVE pidl) {
+        const long long references = ReferenceCountOf(pidl);
+        return references < 0 ? std::wstring() : references == LLONG_MAX ? L"Pinned" : std::to_wstring(references);
+    }, [](PCUIDLIST_RELATIVE pidl1, PCUIDLIST_RELATIVE pidl2) {
+        return CompareValues(ReferenceCountOf(pidl1), ReferenceCountOf(pidl2));
+    }},
+    { L"Description", kSlowTextColumn, 32, &PKEY_FileDescription, [](PCUIDLIST_RELATIVE pidl) {
+        return ImageInfoOf(pidl).description;
+    }},
+    { L"Base Address", kTextColumn, 18, nullptr, [](PCUIDLIST_RELATIVE pidl) {
         wchar_t text[64] = {};
         StringCchPrintfW(text, ARRAYSIZE(text), L"0x%p", Pidl::GetBaseAddress(pidl));
         return std::wstring(text);
@@ -88,7 +214,10 @@ constexpr ColumnDef kColumns[] = {
         return CompareValues(reinterpret_cast<uintptr_t>(Pidl::GetBaseAddress(pidl1)),
             reinterpret_cast<uintptr_t>(Pidl::GetBaseAddress(pidl2)));
     }},
-    { L"Size", kTextColumn, nullptr, [](PCUIDLIST_RELATIVE pidl) {
+    { L"Path", kTextColumn, 48, &PKEY_ItemPathDisplay, [](PCUIDLIST_RELATIVE pidl) {
+        return Pidl::GetPath(pidl);
+    }},
+    { L"Size", kOptionalTextColumn, 16, nullptr, [](PCUIDLIST_RELATIVE pidl) {
         DWORD size = Pidl::GetSize(pidl);
         wchar_t text[64] = {};
         StringCchPrintfW(text, ARRAYSIZE(text), L"0x%X (%u)", size, size);
@@ -96,24 +225,56 @@ constexpr ColumnDef kColumns[] = {
     }, [](PCUIDLIST_RELATIVE pidl1, PCUIDLIST_RELATIVE pidl2) {
         return CompareValues(Pidl::GetSize(pidl1), Pidl::GetSize(pidl2));
     }},
-    { L"Path", kTextColumn, &PKEY_ItemPathDisplay, [](PCUIDLIST_RELATIVE pidl) {
-        return Pidl::GetPath(pidl);
-    }},
-    { L"Company", kSlowTextColumn, &PKEY_Company, [](PCUIDLIST_RELATIVE pidl) {
+    { L"Company", kOptionalSlowTextColumn, 24, &PKEY_Company, [](PCUIDLIST_RELATIVE pidl) {
         return ImageInfoOf(pidl).companyName;
     }},
-    { L"Version", kSlowTextColumn, &PKEY_FileVersion, [](PCUIDLIST_RELATIVE pidl) {
+    { L"Version", kOptionalSlowTextColumn, 16, &PKEY_FileVersion, [](PCUIDLIST_RELATIVE pidl) {
         return ImageInfoOf(pidl).fileVersion;
     }},
-    { L"Architecture", kSlowTextColumn, nullptr, [](PCUIDLIST_RELATIVE pidl) {
+    { L"Architecture", kOptionalSlowTextColumn, 10, nullptr, [](PCUIDLIST_RELATIVE pidl) {
         return ImageInfoOf(pidl).machineType;
-    }},
-    { L"Description", kSlowTextColumn, &PKEY_FileDescription, [](PCUIDLIST_RELATIVE pidl) {
-        return ImageInfoOf(pidl).description;
     }},
 };
 constexpr UINT kColumnCount = ARRAYSIZE(kColumns);
 constexpr UINT kColumnName = 0;
+
+// An item's parsing name, the name the shell uses to find it again, is its module's path: paths are unique among
+// loaded modules. An unloaded module can be listed next to a later load of the same file, so its parsing name also
+// has its load time: "C:\Windows\System32\x.dll|01DC7A2B3C4D5E6F".
+constexpr wchar_t kLoadTimeSeparator = L'|';
+
+std::wstring ParsingNameOf(PCUIDLIST_RELATIVE pidl) {
+    std::wstring name = Pidl::GetPath(pidl);
+    if (Pidl::GetUnloadTime(pidl)) {
+        wchar_t loadTime[24] = {};
+        StringCchPrintfW(loadTime, ARRAYSIZE(loadTime), L"%c%016llX", kLoadTimeSeparator, Pidl::GetLoadTime(pidl));
+        name += loadTime;
+    }
+    return name;
+}
+
+// The item that a parsing name names, if it is listed.
+Pidl::UniqueChild ParseItem(const std::wstring& name) {
+    const size_t separator = name.rfind(kLoadTimeSeparator);
+    if (separator == std::wstring::npos) {
+        auto module = ModuleHelpers::FindLoadedModule(name);
+        return module ? Pidl::Create(module->path, module->baseAddress, module->size, module->loadTime) : nullptr;
+    }
+    const std::wstring path = name.substr(0, separator);
+    wchar_t* end = nullptr;
+    const UINT64 loadTime = wcstoull(name.c_str() + separator + 1, &end, 16);
+    if (*end != L'\0') {
+        return nullptr;
+    }
+    for (const auto& unloaded : ModuleHistory::RecentlyUnloaded()) {
+        if (unloaded.loadTime == loadTime &&
+            CompareStringOrdinal(unloaded.path.c_str(), -1, path.c_str(), -1, TRUE) == CSTR_EQUAL) {
+            return Pidl::Create(unloaded.path, unloaded.baseAddress, unloaded.size, unloaded.loadTime,
+                unloaded.unloadTime);
+        }
+    }
+    return nullptr;
+}
 
 // Which properties the shell shows for an item outside the columns. It asks for these lists through GetDetailsEx.
 struct PropertyList {
@@ -190,6 +351,10 @@ DWORD DropEffectFor(DWORD allowedEffects) {
 }
 } // namespace
 
+ModuleFolder::ModuleFolder() {
+    ModuleHistory::Start();
+}
+
 IFACEMETHODIMP ModuleFolder::GetClassID(CLSID* classId) {
     if (!classId) {
         return E_POINTER;
@@ -233,14 +398,12 @@ IFACEMETHODIMP ModuleFolder::ParseDisplayName(HWND, IBindCtx*, LPWSTR displayNam
     }
     *pidl = nullptr;
 
-    // Accepts the parsing names produced by GetDisplayNameOf: full paths of currently loaded modules.
-    auto module = ModuleHelpers::FindLoadedModule(displayName);
-    if (!module) {
-        Log::Write(Log::Level::Info, L"ParseDisplayName: no loaded module named %s", displayName);
+    // Accepts the parsing names produced by GetDisplayNameOf, of loaded and recently unloaded modules.
+    auto item = ParseItem(displayName);
+    if (!item) {
+        Log::Write(Log::Level::Info, L"ParseDisplayName: no module named %s", displayName);
         return HRESULT_FROM_WIN32(ERROR_FILE_NOT_FOUND);
     }
-    auto item = Pidl::Create(module->path, module->baseAddress, module->size);
-    RETURN_IF_NULL_ALLOC(item);
     if (eaten) {
         *eaten = static_cast<ULONG>(wcslen(displayName));
     }
@@ -262,9 +425,23 @@ IFACEMETHODIMP ModuleFolder::EnumObjects(HWND, SHCONTF flags, IEnumIDList** enum
         return S_FALSE;
     }
 
+    // The loaded modules, then the ghosts of recently unloaded ones.
     EnumIDList::Items items;
+    std::set<std::pair<void*, UINT64>> loads;
     for (const auto& module : ModuleHelpers::GetLoadedModules()) {
-        if (auto item = Pidl::Create(module.path, module.baseAddress, module.size)) {
+        if (auto item = Pidl::Create(module.path, module.baseAddress, module.size, module.loadTime)) {
+            items.push_back(std::move(item));
+            loads.emplace(module.baseAddress, module.loadTime);
+        }
+    }
+    for (const auto& unloaded : ModuleHistory::RecentlyUnloaded()) {
+        // A module that unloaded after the list above was taken is in both lists. List it once; the view hears
+        // about the unload and updates it.
+        if (loads.contains({ unloaded.baseAddress, unloaded.loadTime })) {
+            continue;
+        }
+        if (auto item = Pidl::Create(unloaded.path, unloaded.baseAddress, unloaded.size, unloaded.loadTime,
+            unloaded.unloadTime)) {
             items.push_back(std::move(item));
         }
     }
@@ -308,20 +485,20 @@ IFACEMETHODIMP ModuleFolder::CompareIDs(LPARAM lParam, PCUIDLIST_RELATIVE pidl1,
         return CompareResult(cb1 != cb2 ? CompareValues(cb1, cb2) : memcmp(pidl1, pidl2, cb1));
     }
 
+    // lParam says how to compare: SHCIDS_CANONICALONLY asks whether the IDs are the same item, SHCIDS_ALLFIELDS
+    // whether they are identical, and otherwise its low word is the column to sort by.
     int result = 0;
     if (lParam & SHCIDS_ALLFIELDS) {
-        // Same path but a different address or size means the module was reloaded; reporting a difference
-        // lets a refresh replace the stale item.
-        result = ComparePaths(pidl1, pidl2);
+        // A load and the same load after it unloaded are the same item, but not identical: the view redraws it.
+        result = CompareLoads(pidl1, pidl2);
         if (result == 0) {
-            result = CompareValues(reinterpret_cast<uintptr_t>(Pidl::GetBaseAddress(pidl1)),
-                reinterpret_cast<uintptr_t>(Pidl::GetBaseAddress(pidl2)));
+            result = CompareValues(Pidl::GetUnloadTime(pidl1), Pidl::GetUnloadTime(pidl2));
         }
         if (result == 0) {
             result = CompareValues(Pidl::GetSize(pidl1), Pidl::GetSize(pidl2));
         }
     } else if (lParam & SHCIDS_CANONICALONLY) {
-        result = ComparePaths(pidl1, pidl2);
+        result = CompareLoads(pidl1, pidl2);
     } else {
         const UINT column = static_cast<UINT>(lParam & SHCIDS_COLUMNMASK);
         if (column >= kColumnCount) {
@@ -331,7 +508,7 @@ IFACEMETHODIMP ModuleFolder::CompareIDs(LPARAM lParam, PCUIDLIST_RELATIVE pidl1,
         result = def.compare ? def.compare(pidl1, pidl2)
                              : StrCmpLogicalW(def.getText(pidl1).c_str(), def.getText(pidl2).c_str());
         if (result == 0) {
-            result = ComparePaths(pidl1, pidl2);
+            result = CompareLoads(pidl1, pidl2);
         }
     }
     return CompareResult(result);
@@ -374,7 +551,13 @@ IFACEMETHODIMP ModuleFolder::GetAttributesOf(UINT cidl, PCUITEMID_CHILD_ARRAY ap
     }
     // Items are not streams and have no drop target of their own; dropping on a row uses the folder's.
     const bool folder = cidl == 0 || !apidl;
-    const SFGAOF attributes = folder ? kFolderAttributes : SFGAO_READONLY;
+    SFGAOF attributes = folder ? kFolderAttributes : kItemAttributes;
+    // Unloaded modules show dimmed, like hidden files.
+    if (!folder && std::all_of(apidl, apidl + cidl,
+        [](PCUITEMID_CHILD pidl) { return Pidl::IsOurPidl(pidl) && Pidl::GetUnloadTime(pidl) != 0; })) {
+        attributes |= SFGAO_GHOSTED;
+    }
+    // Callers pass in the attributes they want to know about; some pass 0 for all of them.
     *rgfInOut = *rgfInOut ? (*rgfInOut & attributes) : attributes;
     Log::Write(Log::Level::Trace, L"GetAttributesOf %s attrs=0x%08X", folder ? L"folder" : L"item", *rgfInOut);
     return S_OK;
@@ -400,29 +583,35 @@ IFACEMETHODIMP ModuleFolder::GetUIObjectOf(HWND owner, UINT cidl, PCUITEMID_CHIL
         if (!Pidl::IsOurPidl(apidl[0])) {
             return E_INVALIDARG;
         }
-        // The icon of the file type, as a file system folder would show it.
-        return SHCreateFileExtractIconW(Pidl::GetPath(apidl[0]).c_str(), FILE_ATTRIBUTE_NORMAL, riid, ppv);
+        ComPtr<IExtractIconW> icon;
+        RETURN_IF_FAILED(Microsoft::WRL::MakeAndInitialize<ModuleIcon>(&icon, Pidl::GetPath(apidl[0]),
+            Pidl::GetBaseAddress(apidl[0])));
+        return icon.CopyTo(riid, ppv);
     }
-    if (cidl > 0 && IsEqualIID(riid, IID_IContextMenu)) {
-        std::vector<ContextMenuItemData> items;
-        items.reserve(cidl);
-        for (UINT i = 0; i < cidl; ++i) {
-            if (!Pidl::IsOurPidl(apidl[i])) {
-                Log::Write(Log::Level::Warn, L"GetUIObjectOf: PIDL %u is not ours", i);
-                continue;
-            }
-            auto path = Pidl::GetPath(apidl[i]);
-            auto baseAddress = Pidl::GetBaseAddress(apidl[i]);
-            if (!path.empty()) {
-                items.push_back({ std::move(path), baseAddress });
-            } else {
-                Log::Write(Log::Level::Warn, L"GetUIObjectOf: PIDL %u has empty path", i);
-            }
+    if (cidl == 0) {
+        return E_NOINTERFACE;
+    }
+
+    std::vector<ModuleHelpers::ModuleInfo> items;
+    items.reserve(cidl);
+    for (UINT i = 0; i < cidl; ++i) {
+        if (!Pidl::IsOurPidl(apidl[i])) {
+            Log::Write(Log::Level::Warn, L"GetUIObjectOf: PIDL %u is not ours", i);
+            return E_INVALIDARG;
         }
-        if (items.empty()) {
-            Log::Write(Log::Level::Error, L"GetUIObjectOf: No valid items found");
-            return E_FAIL;
+        // Unloaded items need no flag here: ModuleHelpers::CheckUnload finds that their load is gone.
+        items.push_back({ Pidl::GetPath(apidl[i]), Pidl::GetBaseAddress(apidl[i]), Pidl::GetSize(apidl[i]),
+            Pidl::GetLoadTime(apidl[i]) });
+    }
+    // Dragging items out, or copying them, hands out the module files.
+    if (IsEqualIID(riid, IID_IDataObject)) {
+        std::vector<std::wstring> paths;
+        for (const auto& item : items) {
+            paths.push_back(item.path);
         }
+        return ModuleHelpers::CreateFileDataObject(paths, riid, ppv);
+    }
+    if (IsEqualIID(riid, IID_IContextMenu)) {
         auto menu = Microsoft::WRL::Make<ItemContextMenu>(std::move(items));
         if (!menu) {
             return E_OUTOFMEMORY;
@@ -441,15 +630,15 @@ IFACEMETHODIMP ModuleFolder::GetDisplayNameOf(PCUITEMID_CHILD pidl, SHGDNF flags
     if (!Pidl::IsOurPidl(pidl)) {
         return E_INVALIDARG;
     }
-    auto path = Pidl::GetPath(pidl);
     if (!(flags & SHGDN_FORPARSING)) {
-        return MakeStrRet(PathFindFileNameW(path.c_str()), name);
+        return MakeStrRet(PathFindFileNameW(Pidl::GetPath(pidl).c_str()), name);
     }
 
     // Parsing names must be unique, and file names are not (Explorer loads both the System32 and the
     // WinSxS comctl32.dll), so parse by full module path. ParseDisplayName accepts the same string.
+    const auto parsingName = ParsingNameOf(pidl);
     if ((flags & SHGDN_INFOLDER) || !rootPidl_) {
-        return MakeStrRet(path.c_str(), name);
+        return MakeStrRet(parsingName.c_str(), name);
     }
     wil::unique_cotaskmem_string folderName;
     HRESULT hr = SHGetNameFromIDList(rootPidl_.get(), SIGDN_DESKTOPABSOLUTEPARSING, folderName.put());
@@ -457,7 +646,7 @@ IFACEMETHODIMP ModuleFolder::GetDisplayNameOf(PCUITEMID_CHILD pidl, SHGDNF flags
         Log::Write(Log::Level::Error, L"GetDisplayNameOf: folder parsing name failed: 0x%08X", hr);
         return hr;
     }
-    std::wstring fullName = std::wstring(folderName.get()) + L"\\" + path;
+    std::wstring fullName = std::wstring(folderName.get()) + L"\\" + parsingName;
     return MakeStrRet(fullName.c_str(), name);
 } CATCH_RETURN();
 
@@ -523,12 +712,11 @@ IFACEMETHODIMP ModuleFolder::GetDetailsOf(PCUITEMID_CHILD pidl, UINT column, SHE
     if (!details) {
         return E_POINTER;
     }
-    details->fmt = LVCFMT_LEFT;
-    details->cxChar = 24;
-
     if (column >= kColumnCount) {
         return E_INVALIDARG;
     }
+    details->fmt = LVCFMT_LEFT;
+    details->cxChar = kColumns[column].width;
 
     // Header request
     if (!pidl) {

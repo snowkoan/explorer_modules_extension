@@ -11,9 +11,23 @@ inline constexpr wchar_t kModuleFolderDisplayName[] = L"Explorer Modules";
 // Attributes of the folder itself. Explorer reads them from the registry (written by DllRegisterServer)
 // without loading the DLL, and GetAttributesOf returns them when asked about the folder.
 inline constexpr SFGAOF kFolderAttributes = SFGAO_FOLDER | SFGAO_DROPTARGET;
+// Attributes of every item. Items can be copied or dragged out as their module files.
+inline constexpr SFGAOF kItemAttributes = SFGAO_READONLY | SFGAO_CANCOPY | SFGAO_CANLINK;
 
 // The "Explorer Modules" folder. It lists the modules loaded in the process that hosts it, usually explorer.exe,
-// and loads modules dropped on it.
+// and loads modules dragged and dropped onto it.
+//
+// Explorer creates it from the CLSID registered under This PC (dllmain.cpp) and uses it only through these
+// interfaces:
+//   - Initialize tells the folder where it is: its absolute ID list (PIDL) in the shell namespace.
+//   - EnumObjects lists the items. An item is an ID that the folder makes up (Pidl.h); Explorer keeps it and passes
+//     it back to every other method to say which item it means.
+//   - GetDisplayNameOf and ParseDisplayName convert between items and names. CompareIDs sorts items, and tells
+//     whether two IDs are the same item.
+//   - GetDetailsOf and GetDetailsEx fill the columns. GetUIObjectOf creates the objects for a selection: icon,
+//     context menu, and the data object for dragging and copying.
+//   - CreateViewObject creates the window that shows the folder: the system's standard view (DefView), which calls
+//     all of the above.
 //
 // ChainInterfaces makes QueryInterface answer for each base interface too, from a single vtable.
 class __declspec(uuid("6B4E2E3B-3D6B-4D4E-9A1C-0F0C8D8E8F11")) ModuleFolder final
@@ -22,6 +36,10 @@ class __declspec(uuid("6B4E2E3B-3D6B-4D4E-9A1C-0F0C8D8E8F11")) ModuleFolder fina
         Microsoft::WRL::ChainInterfaces<IPersistFolder2, IPersistFolder, IPersist>,
         IDropTarget> {
 public:
+    // Starts recording module loads and unloads, for the columns that tell who loaded a module and for the
+    // modules that unloaded.
+    ModuleFolder();
+
     // IPersist
     IFACEMETHODIMP GetClassID(CLSID* classId) override;
 

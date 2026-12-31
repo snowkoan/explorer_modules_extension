@@ -1,9 +1,14 @@
 #include "ModuleHelpers.h"
+#include "Loader.h"
 #include "Log.h"
+#include "ModuleHistory.h"
+#include "Pidl.h"
 #include <windows.h>
 #include <psapi.h>
+#include <shlobj.h>
 #include <shlwapi.h>
 #include <strsafe.h>
+#include <wil/com.h>
 #include <wil/resource.h>
 #include <wil/stl.h>
 #include <wil/win32_helpers.h>
@@ -12,6 +17,34 @@
 
 namespace ModuleHelpers {
 namespace {
+
+// What was read from module files, kept for the lifetime of this DLL. Entries are never removed, so references to
+// them stay valid. The base address is part of the key, so a file that is replaced and loaded again is read again.
+template <typename Value>
+class FileCache {
+public:
+    const Value* Find(const std::wstring& path, void* baseAddress) {
+        auto lock = lock_.lock_shared();
+        const auto it = values_.find(Key(path, reinterpret_cast<uintptr_t>(baseAddress)));
+        return it != values_.end() ? &it->second : nullptr;
+    }
+
+    template <typename Read>
+    const Value& Get(const std::wstring& path, void* baseAddress, Read read) {
+        if (const Value* value = Find(path, baseAddress)) {
+            return *value;
+        }
+        // Read without holding the lock: this is file I/O, and slow columns are fetched on several threads.
+        Value value = read(path);
+        auto lock = lock_.lock_exclusive();
+        return values_.try_emplace(Key(path, reinterpret_cast<uintptr_t>(baseAddress)), std::move(value)).first->second;
+    }
+
+private:
+    using Key = std::pair<std::wstring, uintptr_t>;
+    wil::srwlock lock_;
+    std::map<Key, Value> values_;
+};
 
 // Reads only the PE signature and file header rather than mapping the whole image.
 std::wstring ReadMachineType(const std::wstring& path) {
@@ -87,9 +120,24 @@ std::wstring QueryVersionString(const void* versionInfo, const std::wstring& tab
     return value;
 }
 
+bool HasIcon(const std::wstring& path) {
+    // Mapped for its resources only: none of its code runs, and DLL notifications don't report it.
+    wil::unique_hmodule image(
+        LoadLibraryExW(path.c_str(), nullptr, LOAD_LIBRARY_AS_IMAGE_RESOURCE | LOAD_LIBRARY_AS_DATAFILE));
+    bool found = false;
+    if (image) {
+        EnumResourceNamesW(image.get(), RT_GROUP_ICON, [](HMODULE, LPCWSTR, LPWSTR, LONG_PTR found) -> BOOL {
+            *reinterpret_cast<bool*>(found) = true;
+            return FALSE;
+        }, reinterpret_cast<LONG_PTR>(&found));
+    }
+    return found;
+}
+
 ImageInfo ReadImageInfo(const std::wstring& path) {
-    ImageInfo info;
+    ImageInfo info = {};
     info.machineType = ReadMachineType(path);
+    info.hasIcon = HasIcon(path);
 
     DWORD unused = 0;
     const DWORD size = GetFileVersionInfoSizeW(path.c_str(), &unused);
@@ -113,38 +161,58 @@ ImageInfo ReadImageInfo(const std::wstring& path) {
 }
 
 std::optional<ModuleInfo> GetModuleInfo(HMODULE module) {
+    // Read the loader's record first. If the module unloaded meanwhile, that fails quietly, whereas the WIL helper
+    // below would log an error.
+    const auto record = Loader::Read(module);
     ModuleInfo result = {};
     MODULEINFO info = {};
-    if (FAILED(wil::GetModuleFileNameW(module, result.path)) ||
+    if (!record || FAILED(wil::GetModuleFileNameW(module, result.path)) ||
         !GetModuleInformation(GetCurrentProcess(), module, &info, sizeof(info))) {
         return std::nullopt;
     }
     result.baseAddress = info.lpBaseOfDll;
     result.size = info.SizeOfImage;
+    result.loadTime = ModuleHistory::LoadTimeOf(module, *record);
     return result;
 }
 
-// Entries are never removed, so references into the map stay valid while the DLL is loaded.
-wil::srwlock g_imageInfoLock;
-std::map<std::pair<std::wstring, uintptr_t>, ImageInfo> g_imageInfoCache;
+FileCache<ImageInfo> g_imageInfo;
+FileCache<Signature::Result> g_signatures;
 
 } // namespace
 
 const ImageInfo& GetImageInfo(const std::wstring& path, void* baseAddress) {
-    auto key = std::make_pair(path, reinterpret_cast<uintptr_t>(baseAddress));
-    {
-        auto lock = g_imageInfoLock.lock_shared();
-        auto it = g_imageInfoCache.find(key);
-        if (it != g_imageInfoCache.end()) {
-            return it->second;
-        }
-    }
-
-    // Read without holding the lock: this is file I/O, and slow columns are fetched on several threads.
-    ImageInfo info = ReadImageInfo(path);
-    auto lock = g_imageInfoLock.lock_exclusive();
-    return g_imageInfoCache.try_emplace(std::move(key), std::move(info)).first->second;
+    return g_imageInfo.Get(path, baseAddress, ReadImageInfo);
 }
+
+const ImageInfo* FindImageInfo(const std::wstring& path, void* baseAddress) {
+    return g_imageInfo.Find(path, baseAddress);
+}
+
+const Signature::Result& GetSignature(const std::wstring& path, void* baseAddress) {
+    return g_signatures.Get(path, baseAddress, Signature::Check);
+}
+
+HRESULT CreateFileDataObject(const std::vector<std::wstring>& paths, REFIID riid, void** ppv) try {
+    *ppv = nullptr;
+    std::vector<Pidl::UniqueAbsolute> files;
+    std::vector<PCIDLIST_ABSOLUTE> fileIds;
+    for (const auto& path : paths) {
+        Pidl::UniqueAbsolute file(ILCreateFromPathW(path.c_str()));
+        if (!file) {
+            Log::Write(Log::Level::Warn, L"No shell item for %s", path.c_str());
+            continue;
+        }
+        fileIds.push_back(file.get());
+        files.push_back(std::move(file));
+    }
+    if (fileIds.empty()) {
+        return E_FAIL;
+    }
+    wil::com_ptr_nothrow<IShellItemArray> items;
+    RETURN_IF_FAILED(SHCreateShellItemArrayFromIDLists(static_cast<UINT>(fileIds.size()), fileIds.data(), &items));
+    return items->BindToHandler(nullptr, BHID_DataObject, riid, ppv);
+} CATCH_RETURN();
 
 void LoadModules(const std::vector<std::wstring>& paths, HWND owner) {
     std::wstring failures;
@@ -169,36 +237,50 @@ void LoadModules(const std::vector<std::wstring>& paths, HWND owner) {
     }
 }
 
-bool UnloadLibrary(void* baseAddress, const std::wstring& expectedPath) {
-    if (!baseAddress) {
-        return false;
-    }
+UnloadStatus CheckUnload(const ModuleInfo& module, ULONG* references) {
     // Unloading ourselves would unmap the code that is running.
-    if (baseAddress == wil::GetModuleInstanceHandle()) {
-        Log::Write(Log::Level::Warn, L"UnloadLibrary: refusing to unload this extension");
-        return false;
+    if (module.baseAddress == wil::GetModuleInstanceHandle()) {
+        return UnloadStatus::ThisExtension;
     }
-
-    // The base address comes from a PIDL that may be stale: the module it described may have been unloaded and
-    // a different one loaded at the same address.
-    auto module = static_cast<HMODULE>(baseAddress);
+    // The module may have unloaded since it was listed, and another one, or another load of it, taken its address.
+    const auto record = Loader::Read(module.baseAddress);
     std::wstring path;
-    if (FAILED(wil::GetModuleFileNameW(module, path)) ||
-        CompareStringOrdinal(path.c_str(), -1, expectedPath.c_str(), -1, TRUE) != CSTR_EQUAL) {
-        Log::Write(Log::Level::Warn, L"UnloadLibrary: %s is no longer loaded at %p", expectedPath.c_str(), baseAddress);
+    if (!record || ModuleHistory::LoadTimeOf(module.baseAddress, *record) != module.loadTime ||
+        FAILED(wil::GetModuleFileNameW(static_cast<HMODULE>(module.baseAddress), path)) ||
+        CompareStringOrdinal(path.c_str(), -1, module.path.c_str(), -1, TRUE) != CSTR_EQUAL) {
+        return UnloadStatus::NotLoaded;
+    }
+    if (record->IsPinned()) {
+        return UnloadStatus::Pinned;
+    }
+    if (references) {
+        *references = record->loadCount;
+    }
+    return UnloadStatus::CanUnload;
+}
+
+bool UnloadLibrary(const ModuleInfo& module) {
+    if (CheckUnload(module) != UnloadStatus::CanUnload) {
+        Log::Write(Log::Level::Warn, L"UnloadLibrary: %s can't be unloaded", module.path.c_str());
         return false;
     }
-
-    // Each call drops one reference. Stop as soon as the module is gone: the handle is invalid after that.
-    constexpr int kMaxCalls = 100;
+    // Each call releases one reference, whoever took it. Stop as soon as the module is gone: its handle is invalid
+    // after that. The limit is for a module whose references keep growing.
+    constexpr int kMaxCalls = 1000;
     for (int calls = 1; calls <= kMaxCalls; ++calls) {
-        FreeLibrary(module);
-        if (!GetModuleHandleW(path.c_str())) {
-            Log::Write(Log::Level::Info, L"Unloaded %s after %d FreeLibrary calls", path.c_str(), calls);
+        FreeLibrary(static_cast<HMODULE>(module.baseAddress));
+        switch (CheckUnload(module)) {
+        case UnloadStatus::CanUnload:
+            continue;
+        case UnloadStatus::NotLoaded:
+            Log::Write(Log::Level::Info, L"Unloaded %s after %d FreeLibrary calls", module.path.c_str(), calls);
             return true;
+        default:
+            Log::Write(Log::Level::Warn, L"%s was pinned while unloading it", module.path.c_str());
+            return false;
         }
     }
-    Log::Write(Log::Level::Warn, L"%s is still loaded after %d FreeLibrary calls", path.c_str(), kMaxCalls);
+    Log::Write(Log::Level::Warn, L"%s is still loaded after %d FreeLibrary calls", module.path.c_str(), kMaxCalls);
     return false;
 }
 

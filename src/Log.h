@@ -11,7 +11,7 @@ enum class Level {
     Trace
 };
 
-// Messages above this level are dropped. Their arguments are still evaluated, so guard expensive ones with
+// Messages above this level are discarded. Their arguments are still evaluated, so guard expensive ones with
 // `if constexpr (Log::IsEnabled(level))`.
 constexpr Level kMaxLogLevel = Level::Info;
 

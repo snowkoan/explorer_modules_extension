@@ -1,6 +1,5 @@
 #include "ItemContextMenu.h"
 #include "Log.h"
-#include "ModuleHelpers.h"
 #include "Pidl.h"
 
 #include <shellapi.h>
@@ -9,16 +8,19 @@
 #include <wil/resource.h>
 #include <wil/result_macros.h>
 #include <wil/win32_helpers.h>
+#include <algorithm>
 #include <map>
 
 using Microsoft::WRL::ComPtr;
+using ModuleHelpers::UnloadStatus;
 
 namespace {
 enum Command : UINT {
     kCmdOpenLocation,
-    kCmdProperties,
-    kCmdUnload,
+    kCmdCopy,
     kCmdCopyPath,
+    kCmdUnload,
+    kCmdProperties,
     kCmdCount
 };
 
@@ -29,12 +31,13 @@ struct CommandDef {
     const wchar_t* help;
 };
 
-// Indexed by Command.
+// Indexed by Command. The view runs "copy" for Ctrl+C.
 constexpr CommandDef kCommands[kCmdCount] = {
     { "openlocation", L"openlocation", L"Open file &location", L"Opens the folder that contains the module and selects it." },
-    { "properties", L"properties", L"P&roperties", L"Shows the file properties of the module." },
-    { "unload", L"unload", L"&Unload", L"Tries to unload the module from this process, even if it is still in use. Pinned modules stay loaded." },
+    { "copy", L"copy", L"&Copy", L"Copies the module file, to paste it somewhere else." },
     { "copypath", L"copypath", L"Copy &path", L"Copies the full path of the module to the clipboard." },
+    { "unload", L"unload", L"&Unload", L"Tries to unload the module from this process, even if it is still in use. Pinned modules stay loaded." },
+    { "properties", L"properties", L"P&roperties", L"Shows the file properties of the module." },
 };
 
 // Runs on double-click and Enter.
@@ -83,45 +86,101 @@ std::wstring FileNameOf(const std::wstring& path) {
     return PathFindFileNameW(path.c_str());
 }
 
-// Up to kMaxNames file names, one per line.
-std::wstring FileNameList(const std::vector<std::wstring>& paths) {
-    constexpr size_t kMaxNames = 10;
+// Up to kMaxLines lines.
+std::wstring LineList(const std::vector<std::wstring>& lines) {
+    constexpr size_t kMaxLines = 10;
     std::wstring list;
-    for (size_t i = 0; i < paths.size() && i < kMaxNames; ++i) {
-        list += FileNameOf(paths[i]) + L"\n";
+    for (size_t i = 0; i < lines.size() && i < kMaxLines; ++i) {
+        list += lines[i] + L"\n";
     }
-    if (paths.size() > kMaxNames) {
-        list += L"and " + std::to_wstring(paths.size() - kMaxNames) + L" more\n";
+    if (lines.size() > kMaxLines) {
+        list += L"and " + std::to_wstring(lines.size() - kMaxLines) + L" more\n";
     }
     return list;
 }
 
-bool ConfirmUnload(HWND owner, const std::vector<ContextMenuItemData>& items) {
+std::wstring ReferenceCountText(ULONG references) {
+    return std::to_wstring(references) + (references == 1 ? L" reference" : L" references");
+}
+
+// What Unload does to one module.
+struct UnloadPlan {
+    UnloadStatus status;
+    ULONG references;
+};
+
+std::vector<UnloadPlan> PlanUnload(const std::vector<ModuleHelpers::ModuleInfo>& items) {
+    std::vector<UnloadPlan> plans;
+    for (const auto& item : items) {
+        UnloadPlan plan = {};
+        plan.status = ModuleHelpers::CheckUnload(item, &plan.references);
+        plans.push_back(plan);
+    }
+    return plans;
+}
+
+bool CanUnloadAny(const std::vector<UnloadPlan>& plans) {
+    return std::ranges::any_of(plans, [](const UnloadPlan& plan) { return plan.status == UnloadStatus::CanUnload; });
+}
+
+std::wstring PlanText(const std::wstring& name, const UnloadPlan& plan) {
+    switch (plan.status) {
+    case UnloadStatus::CanUnload:
+        return name + L" (" + ReferenceCountText(plan.references) + L")";
+    case UnloadStatus::Pinned:
+        return name + L" (pinned, stays loaded)";
+    case UnloadStatus::ThisExtension:
+        return name + L" (this extension, stays loaded)";
+    default:
+        return name + L" (not loaded)";
+    }
+}
+
+bool ConfirmUnload(HWND owner, const std::vector<ModuleHelpers::ModuleInfo>& items,
+    const std::vector<UnloadPlan>& plans) {
     auto processPath = wil::GetModuleFileNameW(nullptr);
-    std::wstring process = PathFindFileNameW(processPath.get());
+    const std::wstring process = PathFindFileNameW(processPath.get());
+    std::vector<std::wstring> lines;
+    for (size_t i = 0; i < items.size(); ++i) {
+        lines.push_back(PlanText(FileNameOf(items[i].path), plans[i]));
+    }
+    if (!CanUnloadAny(plans)) {
+        const std::wstring message = L"Nothing to unload:\n\n" + LineList(lines) +
+            L"\nWindows doesn't unload pinned modules, or the modules " + process + L" imported when it started.";
+        MessageBoxW(owner, message.c_str(), kMessageTitle, MB_OK | MB_ICONINFORMATION);
+        return false;
+    }
+
+    const size_t unloadable = std::ranges::count_if(plans,
+        [](const UnloadPlan& plan) { return plan.status == UnloadStatus::CanUnload; });
     std::wstring message;
     if (items.size() == 1) {
-        message = L"Unload " + FileNameOf(items[0].path) + L" from " + process + L"?\n\n";
+        message = L"Unload " + FileNameOf(items[0].path) + L" from " + process + L"?\n\nIt has " +
+            ReferenceCountText(plans[0].references) + L". ";
     } else {
-        std::vector<std::wstring> paths;
-        for (const auto& item : items) {
-            paths.push_back(item.path);
-        }
-        message = L"Unload these " + std::to_wstring(items.size()) + L" modules from " + process + L"?\n\n" +
-            FileNameList(paths) + L"\n";
+        message = L"Unload " + (unloadable == items.size() ? L"these " + std::to_wstring(unloadable)
+            : std::to_wstring(unloadable) + L" of these " + std::to_wstring(items.size())) +
+            L" modules from " + process + L"?\n\n" + LineList(lines) + L"\n";
     }
-    message += std::wstring(L"This calls FreeLibrary repeatedly to try to unload ") +
-        (items.size() == 1 ? L"the module" : L"each module") + L", even if other code in " + process +
-        L" still uses it. That can crash " + process + L". Windows keeps pinned modules loaded, so they won't unload.";
+    message += L"This calls FreeLibrary until all references are released, including those that other code in " +
+        process + L" still relies on. That can crash " + process + L".";
     return MessageBoxW(owner, message.c_str(), kMessageTitle, MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2) == IDYES;
 }
 } // namespace
 
-ItemContextMenu::ItemContextMenu(std::vector<ContextMenuItemData> items)
+ItemContextMenu::ItemContextMenu(std::vector<ModuleHelpers::ModuleInfo> items)
     : items_(std::move(items)) {
 }
 
-IFACEMETHODIMP ItemContextMenu::QueryContextMenu(HMENU menu, UINT index, UINT idCmdFirst, UINT idCmdLast, UINT flags) {
+std::vector<std::wstring> ItemContextMenu::Paths() const {
+    std::vector<std::wstring> paths;
+    for (const auto& item : items_) {
+        paths.push_back(item.path);
+    }
+    return paths;
+}
+
+IFACEMETHODIMP ItemContextMenu::QueryContextMenu(HMENU menu, UINT index, UINT idCmdFirst, UINT idCmdLast, UINT flags) try {
     if (!menu) {
         return E_INVALIDARG;
     }
@@ -135,7 +194,8 @@ IFACEMETHODIMP ItemContextMenu::QueryContextMenu(HMENU menu, UINT index, UINT id
         if (defaultOnly && cmd != kDefaultCommand) {
             continue;
         }
-        if (!InsertMenuW(menu, index++, MF_BYPOSITION | MF_STRING, idCmdFirst + cmd, kCommands[cmd].text)) {
+        const UINT state = cmd == kCmdUnload && !CanUnloadAny(PlanUnload(items_)) ? MF_GRAYED : MF_ENABLED;
+        if (!InsertMenuW(menu, index++, MF_BYPOSITION | MF_STRING | state, idCmdFirst + cmd, kCommands[cmd].text)) {
             return HRESULT_FROM_WIN32(GetLastError());
         }
     }
@@ -144,7 +204,7 @@ IFACEMETHODIMP ItemContextMenu::QueryContextMenu(HMENU menu, UINT index, UINT id
     }
     // The code is the largest offset used, plus one.
     return MAKE_HRESULT(SEVERITY_SUCCESS, 0, defaultOnly ? kDefaultCommand + 1 : kCmdCount);
-}
+} CATCH_RETURN();
 
 IFACEMETHODIMP ItemContextMenu::InvokeCommand(LPCMINVOKECOMMANDINFO info) try {
     if (!info) {
@@ -154,13 +214,15 @@ IFACEMETHODIMP ItemContextMenu::InvokeCommand(LPCMINVOKECOMMANDINFO info) try {
     switch (CommandFromInvokeInfo(info)) {
     case kCmdOpenLocation:
         return OpenFileLocations();
-    case kCmdProperties:
-        return ShowProperties(info->hwnd);
+    case kCmdCopy:
+        return CopyFiles();
+    case kCmdCopyPath:
+        return CopyPaths(info->hwnd);
     case kCmdUnload:
         Unload(info->hwnd, showUi);
         return S_OK;
-    case kCmdCopyPath:
-        return CopyPaths(info->hwnd);
+    case kCmdProperties:
+        return ShowProperties(info->hwnd);
     default:
         return E_FAIL;
     }
@@ -232,39 +294,35 @@ HRESULT ItemContextMenu::ShowProperties(HWND owner) const {
     }
 
     // One sheet for the whole selection, like Explorer shows for several files.
-    std::vector<Pidl::UniqueAbsolute> files;
-    std::vector<PCIDLIST_ABSOLUTE> fileIds;
-    for (const auto& item : items_) {
-        Pidl::UniqueAbsolute file(ILCreateFromPathW(item.path.c_str()));
-        if (file) {
-            fileIds.push_back(file.get());
-            files.push_back(std::move(file));
-        }
-    }
-    if (fileIds.empty()) {
-        return E_FAIL;
-    }
-    ComPtr<IShellItemArray> array;
-    RETURN_IF_FAILED(SHCreateShellItemArrayFromIDLists(static_cast<UINT>(fileIds.size()), fileIds.data(), &array));
     ComPtr<IDataObject> dataObject;
-    RETURN_IF_FAILED(array->BindToHandler(nullptr, BHID_DataObject, IID_PPV_ARGS(&dataObject)));
+    RETURN_IF_FAILED(ModuleHelpers::CreateFileDataObject(Paths(), IID_PPV_ARGS(&dataObject)));
     return SHMultiFileProperties(dataObject.Get(), 0);
 }
 
+HRESULT ItemContextMenu::CopyFiles() const {
+    ComPtr<IDataObject> dataObject;
+    RETURN_IF_FAILED(ModuleHelpers::CreateFileDataObject(Paths(), IID_PPV_ARGS(&dataObject)));
+    return OleSetClipboard(dataObject.Get());
+}
+
 void ItemContextMenu::Unload(HWND owner, bool showUi) const {
-    if (showUi && !ConfirmUnload(owner, items_)) {
+    const auto plans = PlanUnload(items_);
+    if (showUi && !ConfirmUnload(owner, items_, plans)) {
         return;
     }
     std::vector<std::wstring> failed;
-    for (const auto& item : items_) {
-        Log::Write(Log::Level::Info, L"Unloading module at %p: %s", item.baseAddress, item.path.c_str());
-        if (!ModuleHelpers::UnloadLibrary(item.baseAddress, item.path)) {
-            failed.push_back(item.path);
+    for (size_t i = 0; i < items_.size(); ++i) {
+        if (plans[i].status != UnloadStatus::CanUnload) {
+            continue;
+        }
+        Log::Write(Log::Level::Info, L"Unloading module at %p: %s", items_[i].baseAddress, items_[i].path.c_str());
+        if (!ModuleHelpers::UnloadLibrary(items_[i])) {
+            failed.push_back(FileNameOf(items_[i].path));
         }
     }
     if (showUi && !failed.empty()) {
-        std::wstring message = L"Could not unload:\n\n" + FileNameList(failed) +
-            L"\nWindows keeps pinned modules loaded, and this extension doesn't unload itself.";
+        const std::wstring message = L"These modules are still loaded:\n\n" + LineList(failed) +
+            L"\nOther code pinned them, or kept loading them, while they were being unloaded.";
         MessageBoxW(owner, message.c_str(), kMessageTitle, MB_OK | MB_ICONINFORMATION);
     }
 }

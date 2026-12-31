@@ -56,11 +56,15 @@ HRESULT DeleteKey(const std::wstring& key) {
 HRESULT Register(const std::wstring& modulePath) {
     const std::wstring clsid = ClsidString();
     const std::wstring classKey = kClassesKey + clsid;
+    // The folder's name, and that it can be opened and shows in the navigation pane.
     RETURN_IF_FAILED(SetValue(classKey, nullptr, kModuleFolderDisplayName));
     RETURN_IF_FAILED(SetValue(classKey, L"System.IsPinnedToNameSpaceTree", DWORD{ 1 }));
     RETURN_IF_FAILED(CreateKey(classKey + kBrowsableCategory));
+    // The DLL that implements the class. Explorer creates it on its UI threads, which are single-threaded apartments.
     RETURN_IF_FAILED(SetValue(classKey + L"\\InProcServer32", nullptr, modulePath));
     RETURN_IF_FAILED(SetValue(classKey + L"\\InProcServer32", L"ThreadingModel", L"Apartment"));
+    // What Explorer needs to know to show the folder without loading the DLL: that it is a folder, with no
+    // subfolders, and its icon (the DLL's icon resource 1).
     RETURN_IF_FAILED(SetValue(classKey + L"\\ShellFolder", L"Attributes", DWORD{ kFolderAttributes }));
     RETURN_IF_FAILED(SetValue(classKey + L"\\ShellFolder", L"FolderValueFlags", static_cast<DWORD>(FWF_NOSUBFOLDERS)));
     RETURN_IF_FAILED(SetValue(classKey + L"\\DefaultIcon", nullptr, modulePath + L",-1"));
@@ -116,6 +120,7 @@ STDAPI DllRegisterServer() try {
         return hr;
     }
     Log::Write(Log::Level::Info, L"Registered %s", modulePath.c_str());
+    // Has open Explorer windows read the registration again, so This PC shows the folder.
     SHChangeNotify(SHCNE_ASSOCCHANGED, SHCNF_IDLIST, nullptr, nullptr);
     return S_OK;
 } CATCH_RETURN();

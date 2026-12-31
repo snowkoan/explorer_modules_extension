@@ -16,6 +16,7 @@
 #include <wil/resource.h>
 #include <wrl.h>
 #include <algorithm>
+#include <climits>
 #include <cstdio>
 #include <cstring>
 #include <functional>
@@ -53,6 +54,12 @@ std::wstring FileNameOf(const std::wstring& path) {
 
 bool EqualsIgnoreCase(const std::wstring& a, const std::wstring& b) {
     return CompareStringOrdinal(a.c_str(), -1, b.c_str(), -1, TRUE) == CSTR_EQUAL;
+}
+
+std::wstring ModulePath(HMODULE module) {
+    wchar_t path[MAX_PATH] = {};
+    GetModuleFileNameW(module, path, ARRAYSIZE(path));
+    return path;
 }
 
 ComPtr<IShellFolder2> CreateFolder(const std::wstring& dllPath, PCIDLIST_ABSOLUTE folderPidl) {
@@ -100,8 +107,44 @@ std::wstring Details(IShellFolder2* folder, PCUITEMID_CHILD item, UINT column) {
     return text.get();
 }
 
-std::wstring PathOf(IShellFolder* folder, PCUITEMID_CHILD item) {
+UINT ColumnCount(IShellFolder2* folder) {
+    UINT count = 0;
+    SHCOLSTATEF state = 0;
+    while (SUCCEEDED(folder->GetDefaultColumnState(count, &state))) {
+        ++count;
+    }
+    return count;
+}
+
+// The index of the column with the title, or UINT_MAX.
+UINT Column(IShellFolder2* folder, const wchar_t* title) {
+    for (UINT column = 0;; ++column) {
+        const std::wstring header = Details(folder, nullptr, column);
+        if (header == title) {
+            return column;
+        }
+        if (header == L"<failed>") {
+            return UINT_MAX;
+        }
+    }
+}
+
+std::wstring Details(IShellFolder2* folder, PCUITEMID_CHILD item, const wchar_t* title) {
+    return Details(folder, item, Column(folder, title));
+}
+
+bool IsUnloaded(IShellFolder2* folder, PCUITEMID_CHILD item) {
+    return !Details(folder, item, L"Unloaded").empty();
+}
+
+// Unique among the folder's items; for unloaded modules, it ends with |<load time>.
+std::wstring ParsingNameOf(IShellFolder* folder, PCUITEMID_CHILD item) {
     return DisplayName(folder, item, SHGDN_INFOLDER | SHGDN_FORPARSING);
+}
+
+std::wstring PathOf(IShellFolder* folder, PCUITEMID_CHILD item) {
+    const std::wstring name = ParsingNameOf(folder, item);
+    return name.substr(0, name.find(L'|'));
 }
 
 UniqueIdList Parse(IShellFolder* folder, std::wstring name) {
@@ -121,6 +164,18 @@ PCUITEMID_CHILD FindByFileName(const std::vector<UniqueIdList>& items, IShellFol
     return nullptr;
 }
 
+// The items that show the same load of a module as item, loaded or unloaded.
+std::vector<PCUITEMID_CHILD> FindLoad(const std::vector<UniqueIdList>& items, IShellFolder* folder,
+    PCUITEMID_CHILD item) {
+    std::vector<PCUITEMID_CHILD> found;
+    for (const auto& candidate : items) {
+        if (folder->CompareIDs(SHCIDS_CANONICALONLY, candidate.get(), item) == S_OK) {
+            found.push_back(candidate.get());
+        }
+    }
+    return found;
+}
+
 int CompareCode(HRESULT hr) {
     return static_cast<short>(HRESULT_CODE(hr));
 }
@@ -136,12 +191,33 @@ bool WaitFor(const std::function<bool()>& condition, DWORD milliseconds) {
     return true;
 }
 
+// Runs this thread's messages until the condition holds or the time is up, and returns whether it holds.
+bool PumpUntil(const std::function<bool()>& condition, DWORD milliseconds) {
+    const ULONGLONG end = GetTickCount64() + milliseconds;
+    for (;;) {
+        MSG msg;
+        while (PeekMessageW(&msg, nullptr, 0, 0, PM_REMOVE)) {
+            TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+        if (condition()) {
+            return true;
+        }
+        const ULONGLONG now = GetTickCount64();
+        if (now >= end) {
+            return false;
+        }
+        MsgWaitForMultipleObjects(0, nullptr, FALSE, static_cast<DWORD>(std::min<ULONGLONG>(end - now, 50)),
+            QS_ALLINPUT);
+    }
+}
+
 // System DLLs this process doesn't load by itself, for loading and unloading in tests.
 std::wstring NextUnloadedSystemDll() {
     static const wchar_t* const kCandidates[] = {
         L"msimg32.dll", L"wtsapi32.dll", L"dwmapi.dll", L"winmm.dll", L"netapi32.dll", L"mpr.dll", L"hid.dll",
         L"credui.dll", L"dxva2.dll", L"winusb.dll", L"wkscli.dll", L"pdh.dll", L"rasapi32.dll", L"mscms.dll",
-        L"cabinet.dll", L"wevtapi.dll", L"dbghelp.dll", L"wintrust.dll", L"imagehlp.dll", L"fltlib.dll",
+        L"cabinet.dll", L"wevtapi.dll", L"dbghelp.dll", L"imagehlp.dll", L"fltlib.dll",
     };
     wchar_t systemDir[MAX_PATH] = {};
     GetSystemDirectoryW(systemDir, ARRAYSIZE(systemDir));
@@ -167,9 +243,28 @@ HRESULT InvokeVerb(IShellFolder* folder, PCUITEMID_CHILD item, const char* verbA
     return menu->InvokeCommand(reinterpret_cast<CMINVOKECOMMANDINFO*>(&info));
 }
 
+// Whether the item's context menu has an enabled Unload command.
+bool CanUnload(IShellFolder* folder, PCUITEMID_CHILD item) {
+    constexpr UINT kFirst = 100;
+    ComPtr<IContextMenu> menu;
+    wil::unique_hmenu popup(CreatePopupMenu());
+    if (FAILED(folder->GetUIObjectOf(nullptr, 1, &item, IID_IContextMenu, nullptr, &menu)) ||
+        FAILED(menu->QueryContextMenu(popup.get(), 0, kFirst, kFirst + 50, CMF_NORMAL))) {
+        return false;
+    }
+    for (int i = 0; i < GetMenuItemCount(popup.get()); ++i) {
+        wchar_t verb[64] = {};
+        if (SUCCEEDED(menu->GetCommandString(GetMenuItemID(popup.get(), i) - kFirst, GCS_VERBW, nullptr,
+                reinterpret_cast<LPSTR>(verb), ARRAYSIZE(verb))) && std::wstring(verb) == L"unload") {
+            return !(GetMenuState(popup.get(), i, MF_BYPOSITION) & MF_GRAYED);
+        }
+    }
+    return false;
+}
+
 // Builds an item ID with our layout from raw parts, so tests can corrupt any field.
 std::vector<BYTE> MakeRawItem(DWORD signature, WORD version, const wchar_t* path, size_t pathBytes) {
-    Pidl::PidlData data = { signature, version, 0x10000, 0x2000 };
+    Pidl::PidlData data = { signature, version, 0x10000, 0x2000, 0x01DC000000000000, 0 };
     const USHORT cb = static_cast<USHORT>(sizeof(USHORT) + sizeof(data) + pathBytes);
     std::vector<BYTE> bytes(cb + sizeof(USHORT));
     std::memcpy(bytes.data(), &cb, sizeof(cb));
@@ -178,8 +273,19 @@ std::vector<BYTE> MakeRawItem(DWORD signature, WORD version, const wchar_t* path
     return bytes;
 }
 
+template <typename T>
+void SetField(std::vector<BYTE>& item, size_t offset, T value) {
+    std::memcpy(item.data() + sizeof(USHORT) + offset, &value, sizeof(value));
+}
+
 PCUITEMID_CHILD AsItem(const std::vector<BYTE>& bytes) {
     return reinterpret_cast<PCUITEMID_CHILD>(bytes.data());
+}
+
+Pidl::PidlData DataOf(PCUITEMID_CHILD item) {
+    Pidl::PidlData data = {};
+    std::memcpy(&data, reinterpret_cast<const BYTE*>(item) + sizeof(USHORT), sizeof(data));
+    return data;
 }
 
 // Data with only a CF_HDROP file list, which is all some programs offer when dragging files.
@@ -208,6 +314,25 @@ ComPtr<IDataObject> MakeFileListData(const std::wstring& path) {
     }
     memory.release();
     return data;
+}
+
+// The files in a data object's CF_HDROP list.
+std::vector<std::wstring> FileListOf(IDataObject* data) {
+    std::vector<std::wstring> paths;
+    FORMATETC format = { CF_HDROP, nullptr, DVASPECT_CONTENT, -1, TYMED_HGLOBAL };
+    STGMEDIUM medium = {};
+    if (FAILED(data->GetData(&format, &medium))) {
+        return paths;
+    }
+    auto drop = static_cast<HDROP>(medium.hGlobal);
+    const UINT count = DragQueryFileW(drop, 0xFFFFFFFF, nullptr, 0);
+    for (UINT i = 0; i < count; ++i) {
+        std::wstring path(DragQueryFileW(drop, i, nullptr, 0) + 1, L'\0');
+        path.resize(DragQueryFileW(drop, i, path.data(), static_cast<UINT>(path.size())));
+        paths.push_back(std::move(path));
+    }
+    ReleaseStgMedium(&medium);
+    return paths;
 }
 
 // Redirects the DLL's calls to an imported function by rewriting its import address table entry.
@@ -285,7 +410,13 @@ bool SetKeySecurity(HKEY root, const std::wstring& key, const wchar_t* sddl) {
         RegSetKeySecurity(handle.get(), DACL_SECURITY_INFORMATION, descriptor.get()) == ERROR_SUCCESS;
 }
 
-// Counts SHCNE_UPDATEDIR notifications for a folder, the way a view of it would see them.
+struct Notification {
+    LONG event;
+    UniqueIdList item;
+    UniqueIdList newItem;
+};
+
+// Collects the change notifications about a folder and its items, the way a view of the folder sees them.
 class ChangeWatcher {
 public:
     explicit ChangeWatcher(PCIDLIST_ABSOLUTE folder) {
@@ -299,7 +430,7 @@ public:
         SetWindowLongPtrW(window_.get(), GWLP_USERDATA, reinterpret_cast<LONG_PTR>(this));
         SHChangeNotifyEntry entry = { folder, FALSE };
         registration_ = SHChangeNotifyRegister(window_.get(), SHCNRF_ShellLevel | SHCNRF_NewDelivery,
-            SHCNE_UPDATEDIR, kMessage, 1, &entry);
+            SHCNE_CREATE | SHCNE_DELETE | SHCNE_RENAMEITEM | SHCNE_UPDATEITEM | SHCNE_UPDATEDIR, kMessage, 1, &entry);
     }
 
     ~ChangeWatcher() {
@@ -312,18 +443,11 @@ public:
         return registration_ != 0;
     }
 
-    // Pumps messages for the given time and returns the number of notifications that arrived.
-    int Count(DWORD milliseconds) {
-        count_ = 0;
-        const ULONGLONG end = GetTickCount64() + milliseconds;
-        for (ULONGLONG now = GetTickCount64(); now < end; now = GetTickCount64()) {
-            MsgWaitForMultipleObjects(0, nullptr, FALSE, static_cast<DWORD>(end - now), QS_ALLINPUT);
-            MSG msg;
-            while (PeekMessageW(&msg, nullptr, 0, 0, PM_REMOVE)) {
-                DispatchMessageW(&msg);
-            }
-        }
-        return count_;
+    // Pumps messages for the given time and returns the notifications that arrived.
+    std::vector<Notification> Collect(DWORD milliseconds) {
+        notifications_.clear();
+        PumpUntil([] { return false; }, milliseconds);
+        return std::move(notifications_);
     }
 
 private:
@@ -336,9 +460,10 @@ private:
             LONG event = 0;
             if (HANDLE lock = SHChangeNotification_Lock(reinterpret_cast<HANDLE>(wParam),
                     static_cast<DWORD>(lParam), &pidls, &event)) {
+                self->notifications_.push_back({ event, UniqueIdList(pidls[0] ? ILClone(pidls[0]) : nullptr),
+                    UniqueIdList(pidls[1] ? ILClone(pidls[1]) : nullptr) });
                 SHChangeNotification_Unlock(lock);
             }
-            ++self->count_;
             return 0;
         }
         return DefWindowProcW(window, message, wParam, lParam);
@@ -346,8 +471,32 @@ private:
 
     wil::unique_hwnd window_;
     ULONG registration_ = 0;
-    int count_ = 0;
+    std::vector<Notification> notifications_;
 };
+
+// Whether one of the notifications is the event for the loaded module at path. Renames are to its unloaded item.
+bool HasNotification(const Fixture& f, const std::vector<Notification>& notifications, LONG event,
+    const std::wstring& path) {
+    for (const auto& notification : notifications) {
+        if (notification.event != event || !notification.item ||
+            !ILIsParent(f.folderPidl.get(), notification.item.get(), TRUE)) {
+            continue;
+        }
+        PCUITEMID_CHILD item = ILFindLastID(notification.item.get());
+        if (!EqualsIgnoreCase(PathOf(f.folder.Get(), item), path) || IsUnloaded(f.folder.Get(), item)) {
+            continue;
+        }
+        if (event != SHCNE_RENAMEITEM) {
+            return true;
+        }
+        PCUITEMID_CHILD newItem = notification.newItem ? ILFindLastID(notification.newItem.get()) : nullptr;
+        if (newItem && IsUnloaded(f.folder.Get(), newItem) &&
+            f.folder->CompareIDs(SHCIDS_CANONICALONLY, item, newItem) == S_OK) {
+            return true;
+        }
+    }
+    return false;
+}
 
 void TestInterfaces(Fixture& f) {
     ComPtr<IShellFolder> shellFolder;
@@ -423,7 +572,9 @@ void TestAttributes(Fixture& f) {
     auto items = Enumerate(f.folder.Get());
     PCUITEMID_CHILD item = items.front().get();
     attributes = 0;
-    CHECK(SUCCEEDED(f.folder->GetAttributesOf(1, &item, &attributes)) && attributes == SFGAO_READONLY);
+    CHECK(SUCCEEDED(f.folder->GetAttributesOf(1, &item, &attributes)) && attributes == kItemAttributes);
+    attributes = SFGAO_CANCOPY | SFGAO_GHOSTED;
+    CHECK(SUCCEEDED(f.folder->GetAttributesOf(1, &item, &attributes)) && attributes == SFGAO_CANCOPY);
 }
 
 void TestMalformedItemsAreRejected(Fixture& f) {
@@ -437,6 +588,7 @@ void TestMalformedItemsAreRejected(Fixture& f) {
     const std::vector<BYTE> malformed[] = {
         MakeRawItem(0x12345678, Pidl::kVersion, path, pathBytes),
         MakeRawItem(Pidl::kSignature, Pidl::kVersion + 1, path, pathBytes),
+        MakeRawItem(Pidl::kSignature, Pidl::kVersion - 1, path, pathBytes),
         MakeRawItem(Pidl::kSignature, Pidl::kVersion, path, pathBytes - sizeof(wchar_t)), // no terminator
         MakeRawItem(Pidl::kSignature, Pidl::kVersion, path, pathBytes + 1),               // odd length
         MakeRawItem(Pidl::kSignature, Pidl::kVersion, path, 0),                           // no path
@@ -461,16 +613,17 @@ void TestDisplayNamesAndParsing(Fixture& f) {
     auto items = Enumerate(f.folder.Get());
     std::vector<std::wstring> parsingNames;
     for (const auto& item : items) {
+        const std::wstring parsingName = ParsingNameOf(f.folder.Get(), item.get());
         const std::wstring path = PathOf(f.folder.Get(), item.get());
         CHECK(!PathIsRelativeW(path.c_str()));
         CHECK(DisplayName(f.folder.Get(), item.get(), SHGDN_NORMAL) == FileNameOf(path));
 
         const std::wstring full = DisplayName(f.folder.Get(), item.get(), SHGDN_FORPARSING);
-        CHECK(full == f.folderParsingName + L"\\" + path);
+        CHECK(full == f.folderParsingName + L"\\" + parsingName);
 
-        auto parsed = Parse(f.folder.Get(), path);
-        CHECK(parsed && f.folder->CompareIDs(SHCIDS_CANONICALONLY, parsed.get(), item.get()) == S_OK);
-        parsingNames.push_back(path);
+        auto parsed = Parse(f.folder.Get(), parsingName);
+        CHECK(parsed && f.folder->CompareIDs(SHCIDS_ALLFIELDS, parsed.get(), item.get()) == S_OK);
+        parsingNames.push_back(parsingName);
     }
     std::sort(parsingNames.begin(), parsingNames.end(), [](const std::wstring& a, const std::wstring& b) {
         return CompareStringOrdinal(a.c_str(), -1, b.c_str(), -1, TRUE) == CSTR_LESS_THAN;
@@ -479,17 +632,28 @@ void TestDisplayNamesAndParsing(Fixture& f) {
 
     CHECK(!Parse(f.folder.Get(), L"kernel32.dll"));
     CHECK(!Parse(f.folder.Get(), L"C:\\does\\not\\exist.dll"));
+    // Unloaded modules are named by path and load time.
+    const std::wstring kernel32 = ModulePath(GetModuleHandleW(L"kernel32.dll"));
+    CHECK(!Parse(f.folder.Get(), kernel32 + L"|0"));
+    CHECK(!Parse(f.folder.Get(), kernel32 + L"|not a time"));
 }
 
 void TestColumns(Fixture& f) {
-    constexpr UINT kColumnCount = 8;
-    SHCOLSTATEF state = 0;
-    CHECK(FAILED(f.folder->GetDefaultColumnState(kColumnCount, &state)));
-    for (UINT column = 0; column < kColumnCount; ++column) {
+    const wchar_t* const kTitles[] = {
+        L"Name", L"Loaded", L"Unloaded", L"Load reason", L"Loaded by", L"Signed by", L"References", L"Description",
+        L"Base Address", L"Path", L"Size", L"Company", L"Version", L"Architecture",
+    };
+    // These read the image file, so the view fetches them off the UI thread.
+    const std::wstring kSlowTitles[] = { L"Signed by", L"Description", L"Company", L"Version", L"Architecture" };
+    // These, and the ones after them, are only shown when the user adds them.
+    const UINT firstOptional = Column(f.folder.Get(), L"Size");
+    CHECK(ColumnCount(f.folder.Get()) == ARRAYSIZE(kTitles));
+    for (UINT column = 0; column < ARRAYSIZE(kTitles); ++column) {
+        SHCOLSTATEF state = 0;
+        CHECK(Details(f.folder.Get(), nullptr, column) == kTitles[column]);
         CHECK(SUCCEEDED(f.folder->GetDefaultColumnState(column, &state)));
-        // The columns read from the image file are fetched off the UI thread.
-        CHECK(((state & SHCOLSTATE_SLOW) != 0) == (column >= 4));
-        CHECK(Details(f.folder.Get(), nullptr, column) != L"<failed>");
+        CHECK(((state & SHCOLSTATE_SLOW) != 0) == std::ranges::contains(kSlowTitles, kTitles[column]));
+        CHECK(((state & SHCOLSTATE_ONBYDEFAULT) != 0) == (column < firstOptional));
     }
 
     auto items = Enumerate(f.folder.Get());
@@ -497,12 +661,57 @@ void TestColumns(Fixture& f) {
     CHECK(kernel32);
     if (kernel32) {
         const std::wstring path = PathOf(f.folder.Get(), kernel32);
-        CHECK(Details(f.folder.Get(), kernel32, 0) == FileNameOf(path));
-        CHECK(Details(f.folder.Get(), kernel32, 3) == path);
-        CHECK(Details(f.folder.Get(), kernel32, 4) == L"Microsoft Corporation");
+        CHECK(Details(f.folder.Get(), kernel32, L"Name") == FileNameOf(path));
+        CHECK(Details(f.folder.Get(), kernel32, L"Path") == path);
+        CHECK(Details(f.folder.Get(), kernel32, L"Company") == L"Microsoft Corporation");
+        CHECK(Details(f.folder.Get(), kernel32, L"Signed by") == L"Microsoft Windows");
+        CHECK(!Details(f.folder.Get(), kernel32, L"Loaded").empty());
+        CHECK(Details(f.folder.Get(), kernel32, L"Unloaded").empty());
 #if defined(_M_X64)
-        CHECK(Details(f.folder.Get(), kernel32, 6) == L"x64");
+        CHECK(Details(f.folder.Get(), kernel32, L"Architecture") == L"x64");
 #endif
+    }
+    auto self = FindByFileName(items, f.folder.Get(), FileNameOf(f.dllPath).c_str());
+    CHECK(self && Details(f.folder.Get(), self, L"Signed by") == L"Not signed");
+    auto exe = FindByFileName(items, f.folder.Get(), FileNameOf(ModulePath(nullptr)).c_str());
+    CHECK(exe && Details(f.folder.Get(), exe, L"Load reason") == L"Process executable");
+
+    // A static import names the module that imported it.
+    size_t staticImports = 0;
+    for (const auto& item : items) {
+        const std::wstring importer = Details(f.folder.Get(), item.get(), L"Loaded by");
+        if (Details(f.folder.Get(), item.get(), L"Load reason") == L"Static import" && !importer.empty()) {
+            ++staticImports;
+            CHECK(FindByFileName(items, f.folder.Get(), importer.c_str()) != nullptr);
+        }
+    }
+    CHECK(staticImports > 0);
+}
+
+void TestLoadedBy(Fixture& f) {
+    // Who called LoadLibrary: this program, then nothing else that isn't the loader.
+    const std::wstring path = NextUnloadedSystemDll();
+    wil::unique_hmodule module(LoadLibraryW(path.c_str()));
+    auto item = Parse(f.folder.Get(), path);
+    CHECK(item);
+    if (!item) {
+        return;
+    }
+    CHECK(Details(f.folder.Get(), item.get(), L"Load reason") == L"LoadLibrary");
+    CHECK(EqualsIgnoreCase(Details(f.folder.Get(), item.get(), L"Loaded by"), FileNameOf(ModulePath(nullptr))));
+
+    // Modules loaded by a drop name this extension, which loads them on its own thread.
+    const std::wstring dropped = NextUnloadedSystemDll();
+    ComPtr<IDropTarget> target;
+    auto fileList = MakeFileListData(dropped);
+    DWORD effect = DROPEFFECT_COPY;
+    CHECK(SUCCEEDED(f.folder->CreateViewObject(nullptr, IID_PPV_ARGS(&target))) && fileList &&
+        SUCCEEDED(target->Drop(fileList.Get(), 0, {}, &effect)));
+    CHECK(WaitFor([&] { return GetModuleHandleW(dropped.c_str()) != nullptr; }, 5000));
+    auto droppedItem = Parse(f.folder.Get(), dropped);
+    CHECK(droppedItem && Details(f.folder.Get(), droppedItem.get(), L"Loaded by").starts_with(FileNameOf(f.dllPath)));
+    if (HMODULE loaded = GetModuleHandleW(dropped.c_str())) {
+        FreeLibrary(loaded);
     }
 }
 
@@ -512,7 +721,11 @@ void TestSorting(Fixture& f) {
     for (const auto& item : items) {
         sorted.push_back(item.get());
     }
-    for (UINT column = 0; column < 8; ++column) {
+    const UINT baseAddress = Column(f.folder.Get(), L"Base Address");
+    const UINT size = Column(f.folder.Get(), L"Size");
+    const UINT loaded = Column(f.folder.Get(), L"Loaded");
+    const UINT references = Column(f.folder.Get(), L"References");
+    for (UINT column = 0; column < ColumnCount(f.folder.Get()); ++column) {
         std::sort(sorted.begin(), sorted.end(), [&](PCUITEMID_CHILD a, PCUITEMID_CHILD b) {
             return CompareCode(f.folder->CompareIDs(column, a, b)) < 0;
         });
@@ -520,35 +733,61 @@ void TestSorting(Fixture& f) {
             CHECK(CompareCode(f.folder->CompareIDs(column, sorted[i - 1], sorted[i])) < 0);
             CHECK(CompareCode(f.folder->CompareIDs(column, sorted[i], sorted[i - 1])) > 0);
         }
-        // Numeric columns sort by value, not by their text.
-        for (size_t i = 1; column == 1 && i < sorted.size(); ++i) {
-            CHECK(wcstoull(Details(f.folder.Get(), sorted[i - 1], 1).c_str(), nullptr, 16) <
-                wcstoull(Details(f.folder.Get(), sorted[i], 1).c_str(), nullptr, 16));
+        // Numeric columns sort by value, not by their text. A module loaded again often gets the address it had.
+        for (size_t i = 1; column == baseAddress && i < sorted.size(); ++i) {
+            CHECK(wcstoull(Details(f.folder.Get(), sorted[i - 1], column).c_str(), nullptr, 16) <=
+                wcstoull(Details(f.folder.Get(), sorted[i], column).c_str(), nullptr, 16));
         }
-        for (size_t i = 1; column == 2 && i < sorted.size(); ++i) {
-            CHECK(wcstoul(Details(f.folder.Get(), sorted[i - 1], 2).c_str(), nullptr, 16) <=
-                wcstoul(Details(f.folder.Get(), sorted[i], 2).c_str(), nullptr, 16));
+        for (size_t i = 1; column == size && i < sorted.size(); ++i) {
+            CHECK(wcstoul(Details(f.folder.Get(), sorted[i - 1], column).c_str(), nullptr, 16) <=
+                wcstoul(Details(f.folder.Get(), sorted[i], column).c_str(), nullptr, 16));
+        }
+        for (size_t i = 1; column == loaded && i < sorted.size(); ++i) {
+            CHECK(DataOf(sorted[i - 1]).loadTime <= DataOf(sorted[i]).loadTime);
+        }
+        // Pinned modules count as the most references.
+        auto count = [&](PCUITEMID_CHILD item) {
+            const std::wstring text = Details(f.folder.Get(), item, column);
+            return text == L"Pinned" ? LLONG_MAX : text.empty() ? -1 : std::stoll(text);
+        };
+        for (size_t i = 1; column == references && i < sorted.size(); ++i) {
+            CHECK(count(sorted[i - 1]) <= count(sorted[i]));
         }
     }
 
-    // The same module at another address is a different item, except for canonical comparison.
+    // An item is one load of a module: the module loaded again, at another time or address, is another item. The
+    // same load once the module unloaded is the same item, changed.
     const wchar_t path[] = L"C:\\x.dll";
     auto first = MakeRawItem(Pidl::kSignature, Pidl::kVersion, path, sizeof(path));
-    auto reloaded = first;
-    reloaded[sizeof(USHORT) + offsetof(Pidl::PidlData, baseAddress)] ^= 0x10;
-    CHECK(f.folder->CompareIDs(SHCIDS_ALLFIELDS, AsItem(first), AsItem(reloaded)) != S_OK);
-    CHECK(f.folder->CompareIDs(SHCIDS_CANONICALONLY, AsItem(first), AsItem(reloaded)) == S_OK);
+    auto later = first;
+    SetField(later, offsetof(Pidl::PidlData, loadTime), DataOf(AsItem(first)).loadTime + 1);
+    auto moved = first;
+    SetField(moved, offsetof(Pidl::PidlData, baseAddress), UINT64{ 0x20000 });
+    auto unloaded = first;
+    SetField(unloaded, offsetof(Pidl::PidlData, unloadTime), DataOf(AsItem(first)).loadTime + 1);
+    CHECK(f.folder->CompareIDs(SHCIDS_CANONICALONLY, AsItem(first), AsItem(later)) != S_OK);
+    CHECK(f.folder->CompareIDs(SHCIDS_CANONICALONLY, AsItem(first), AsItem(moved)) != S_OK);
+    CHECK(f.folder->CompareIDs(SHCIDS_CANONICALONLY, AsItem(first), AsItem(unloaded)) == S_OK);
+    CHECK(f.folder->CompareIDs(SHCIDS_ALLFIELDS, AsItem(first), AsItem(unloaded)) != S_OK);
 }
 
 void TestSlowColumnsAreThreadSafe(Fixture& f) {
     auto items = Enumerate(f.folder.Get());
-    // Several threads read the image info cache while it fills, as background threads of the view do.
+    std::vector<UINT> slowColumns;
+    for (UINT column = 0; column < ColumnCount(f.folder.Get()); ++column) {
+        SHCOLSTATEF state = 0;
+        if (SUCCEEDED(f.folder->GetDefaultColumnState(column, &state)) && (state & SHCOLSTATE_SLOW)) {
+            slowColumns.push_back(column);
+        }
+    }
+    // Several threads read the image info and signature caches while they fill, as background threads of the
+    // view do.
     std::vector<std::vector<std::wstring>> results(8);
     std::vector<std::thread> threads;
     for (auto& result : results) {
         threads.emplace_back([&] {
             for (const auto& item : items) {
-                for (UINT column = 4; column < 8; ++column) {
+                for (UINT column : slowColumns) {
                     result.push_back(Details(f.folder.Get(), item.get(), column));
                 }
             }
@@ -564,10 +803,13 @@ void TestSlowColumnsAreThreadSafe(Fixture& f) {
 
 void TestPropertyKeys(Fixture& f) {
     SHCOLUMNID key = {};
-    CHECK(SUCCEEDED(f.folder->MapColumnToSCID(0, &key)) && IsEqualPropertyKey(key, PKEY_ItemNameDisplay));
-    CHECK(SUCCEEDED(f.folder->MapColumnToSCID(4, &key)) && IsEqualPropertyKey(key, PKEY_Company));
-    CHECK(f.folder->MapColumnToSCID(1, &key) == E_NOTIMPL);
-    CHECK(f.folder->MapColumnToSCID(8, &key) == E_INVALIDARG);
+    const UINT count = ColumnCount(f.folder.Get());
+    CHECK(SUCCEEDED(f.folder->MapColumnToSCID(Column(f.folder.Get(), L"Name"), &key)) &&
+        IsEqualPropertyKey(key, PKEY_ItemNameDisplay));
+    CHECK(SUCCEEDED(f.folder->MapColumnToSCID(Column(f.folder.Get(), L"Company"), &key)) &&
+        IsEqualPropertyKey(key, PKEY_Company));
+    CHECK(f.folder->MapColumnToSCID(Column(f.folder.Get(), L"Base Address"), &key) == E_NOTIMPL);
+    CHECK(f.folder->MapColumnToSCID(count, &key) == E_INVALIDARG);
 
     auto items = Enumerate(f.folder.Get());
     auto kernel32 = FindByFileName(items, f.folder.Get(), L"kernel32.dll");
@@ -576,7 +818,7 @@ void TestPropertyKeys(Fixture& f) {
         return;
     }
     // Every mapped column has the same value through either interface.
-    for (UINT column = 0; column < 8; ++column) {
+    for (UINT column = 0; column < count; ++column) {
         if (FAILED(f.folder->MapColumnToSCID(column, &key))) {
             continue;
         }
@@ -593,16 +835,70 @@ void TestPropertyKeys(Fixture& f) {
     CHECK(FAILED(f.folder->GetDetailsEx(kernel32, &PKEY_Size, &value)));
 }
 
-void TestIcons(Fixture& f) {
-    auto items = Enumerate(f.folder.Get());
-    PCUITEMID_CHILD item = items.front().get();
+ComPtr<IExtractIconW> IconOf(IShellFolder* folder, PCUITEMID_CHILD item) {
     ComPtr<IExtractIconW> icon;
-    CHECK(SUCCEEDED(f.folder->GetUIObjectOf(nullptr, 1, &item, IID_IExtractIconW, nullptr, &icon)));
+    CHECK(SUCCEEDED(folder->GetUIObjectOf(nullptr, 1, &item, IID_IExtractIconW, nullptr, &icon)));
+    return icon;
+}
+
+void TestIcons(Fixture& f) {
+    wchar_t location[MAX_PATH] = {};
+    int index = -1;
+    UINT flags = 0;
+    HICON largeIcon = nullptr;
+    HICON smallIcon = nullptr;
+
+    // Modules with icons show their own.
+    const std::wstring shell32 = ModulePath(GetModuleHandleW(L"shell32.dll"));
+    auto item = Parse(f.folder.Get(), shell32);
+    auto icon = item ? IconOf(f.folder.Get(), item.get()) : nullptr;
     if (icon) {
-        wchar_t location[MAX_PATH] = {};
-        int index = 0;
-        UINT flags = 0;
-        CHECK(SUCCEEDED(icon->GetIconLocation(0, location, ARRAYSIZE(location), &index, &flags)));
+        CHECK(icon->GetIconLocation(0, location, ARRAYSIZE(location), &index, &flags) == S_OK);
+        CHECK(EqualsIgnoreCase(location, shell32) && index == 0 && (flags & GIL_PERINSTANCE));
+        // The caller extracts it from the file.
+        CHECK(icon->Extract(location, index, &largeIcon, &smallIcon, MAKELONG(32, 16)) == S_FALSE);
+    }
+
+    // Others show the icon of their file type.
+    const std::wstring ntdll = ModulePath(GetModuleHandleW(L"ntdll.dll"));
+    item = Parse(f.folder.Get(), ntdll);
+    icon = item ? IconOf(f.folder.Get(), item.get()) : nullptr;
+    if (icon) {
+        CHECK(icon->GetIconLocation(0, location, ARRAYSIZE(location), &index, &flags) == S_OK);
+        CHECK(!EqualsIgnoreCase(location, ntdll));
+    }
+
+    // Finding out takes reading the file, which views do off the UI thread. The module must be one that no earlier
+    // test read the image of.
+    const std::wstring path = NextUnloadedSystemDll();
+    wil::unique_hmodule module(LoadLibraryW(path.c_str()));
+    item = Parse(f.folder.Get(), path);
+    icon = item ? IconOf(f.folder.Get(), item.get()) : nullptr;
+    if (icon) {
+        CHECK(icon->GetIconLocation(GIL_ASYNC, location, ARRAYSIZE(location), &index, &flags) == E_PENDING);
+        CHECK(icon->GetIconLocation(0, location, ARRAYSIZE(location), &index, &flags) == S_OK);
+        CHECK(icon->GetIconLocation(GIL_ASYNC, location, ARRAYSIZE(location), &index, &flags) == S_OK);
+    }
+}
+
+void TestDataObject(Fixture& f) {
+    auto items = Enumerate(f.folder.Get());
+    PCUITEMID_CHILD selection[] = {
+        FindByFileName(items, f.folder.Get(), L"kernel32.dll"),
+        FindByFileName(items, f.folder.Get(), L"shell32.dll"),
+    };
+    CHECK(selection[0] && selection[1]);
+    if (!selection[0] || !selection[1]) {
+        return;
+    }
+    // Dragging or copying items hands out their module files.
+    ComPtr<IDataObject> data;
+    CHECK(SUCCEEDED(f.folder->GetUIObjectOf(nullptr, 2, selection, IID_IDataObject, nullptr, &data)));
+    auto files = data ? FileListOf(data.Get()) : std::vector<std::wstring>();
+    CHECK(files.size() == 2);
+    for (PCUITEMID_CHILD item : selection) {
+        const std::wstring path = PathOf(f.folder.Get(), item);
+        CHECK(std::ranges::any_of(files, [&](const std::wstring& file) { return EqualsIgnoreCase(file, path); }));
     }
 }
 
@@ -618,9 +914,10 @@ void TestContextMenu(Fixture& f) {
     CHECK(FAILED(menu.As(&menu2)));
 
     constexpr UINT kFirst = 100;
+    constexpr UINT kCommands = 5;
     wil::unique_hmenu full(CreatePopupMenu());
-    CHECK(menu->QueryContextMenu(full.get(), 0, kFirst, kFirst + 50, CMF_NORMAL) == MAKE_HRESULT(0, 0, 4));
-    CHECK(GetMenuItemCount(full.get()) == 4);
+    CHECK(menu->QueryContextMenu(full.get(), 0, kFirst, kFirst + 50, CMF_NORMAL) == MAKE_HRESULT(0, 0, kCommands));
+    CHECK(GetMenuItemCount(full.get()) == kCommands);
     CHECK(GetMenuDefaultItem(full.get(), FALSE, 0) == kFirst);
 
     // Double-click and Enter ask for the default command only.
@@ -633,28 +930,58 @@ void TestContextMenu(Fixture& f) {
     CHECK(SUCCEEDED(menu->QueryContextMenu(noDefault.get(), 0, kFirst, kFirst + 50, CMF_NODEFAULT)));
     CHECK(GetMenuDefaultItem(noDefault.get(), FALSE, 0) == static_cast<UINT>(-1));
 
-    for (UINT id = 0; id < 4; ++id) {
+    const wchar_t* const kVerbs[kCommands] = { L"openlocation", L"copy", L"copypath", L"unload", L"properties" };
+    for (UINT id = 0; id < kCommands; ++id) {
         CHECK(menu->GetCommandString(id, GCS_VALIDATEW, nullptr, nullptr, 0) == S_OK);
+        wchar_t verbW[64] = {};
+        CHECK(SUCCEEDED(menu->GetCommandString(id, GCS_VERBW, nullptr, reinterpret_cast<LPSTR>(verbW),
+            ARRAYSIZE(verbW))) && std::wstring(verbW) == kVerbs[id]);
     }
-    CHECK(menu->GetCommandString(4, GCS_VALIDATEW, nullptr, nullptr, 0) == S_FALSE);
+    CHECK(menu->GetCommandString(kCommands, GCS_VALIDATEW, nullptr, nullptr, 0) == S_FALSE);
 
-    wchar_t verbW[64] = {};
-    CHECK(SUCCEEDED(menu->GetCommandString(2, GCS_VERBW, nullptr, reinterpret_cast<LPSTR>(verbW), ARRAYSIZE(verbW))));
-    CHECK(std::wstring(verbW) == L"unload");
     char verbA[64] = {};
-    CHECK(SUCCEEDED(menu->GetCommandString(2, GCS_VERBA, nullptr, verbA, ARRAYSIZE(verbA))));
+    CHECK(SUCCEEDED(menu->GetCommandString(3, GCS_VERBA, nullptr, verbA, ARRAYSIZE(verbA))));
     CHECK(std::string(verbA) == "unload");
     char helpA[256] = {};
-    CHECK(SUCCEEDED(menu->GetCommandString(2, GCS_HELPTEXTA, nullptr, helpA, ARRAYSIZE(helpA))) && helpA[0]);
+    CHECK(SUCCEEDED(menu->GetCommandString(3, GCS_HELPTEXTA, nullptr, helpA, ARRAYSIZE(helpA))) && helpA[0]);
 
     CHECK(FAILED(InvokeVerb(f.folder.Get(), item, "nosuchverb", nullptr)));
     CHECK(FAILED(InvokeVerb(f.folder.Get(), item, "unload", L"nosuchverb")));
 }
 
+void TestReferenceCounts(Fixture& f) {
+    const std::wstring path = NextUnloadedSystemDll();
+    wil::unique_hmodule module(LoadLibraryW(path.c_str()));
+    auto item = Parse(f.folder.Get(), path);
+    CHECK(item);
+    if (!item) {
+        return;
+    }
+    CHECK(Details(f.folder.Get(), item.get(), L"References") == L"1");
+    CHECK(CanUnload(f.folder.Get(), item.get()));
+    {
+        wil::unique_hmodule again(LoadLibraryW(path.c_str()));
+        CHECK(Details(f.folder.Get(), item.get(), L"References") == L"2");
+    }
+    CHECK(Details(f.folder.Get(), item.get(), L"References") == L"1");
+
+    // FreeLibrary doesn't unload pinned modules, or the ones the process imported when it started. This extension
+    // pins itself once the folder is created.
+    const std::wstring pinned[] = {
+        ModulePath(nullptr), ModulePath(GetModuleHandleW(L"kernel32.dll")),
+        ModulePath(GetModuleHandleW(L"shell32.dll")), f.dllPath,
+    };
+    for (const auto& pinnedPath : pinned) {
+        auto pinnedItem = Parse(f.folder.Get(), pinnedPath);
+        CHECK(pinnedItem && Details(f.folder.Get(), pinnedItem.get(), L"References") == L"Pinned");
+        CHECK(pinnedItem && !CanUnload(f.folder.Get(), pinnedItem.get()));
+    }
+}
+
 void TestUnload(Fixture& f) {
-    // Through an ANSI verb.
+    // Through an ANSI verb, releasing every reference.
     const std::wstring path1 = NextUnloadedSystemDll();
-    CHECK(!path1.empty() && LoadLibraryW(path1.c_str()));
+    CHECK(!path1.empty() && LoadLibraryW(path1.c_str()) && LoadLibraryW(path1.c_str()));
     auto item1 = Parse(f.folder.Get(), path1);
     CHECK(item1 && SUCCEEDED(InvokeVerb(f.folder.Get(), item1.get(), "unload", nullptr)));
     CHECK(!GetModuleHandleW(path1.c_str()));
@@ -666,23 +993,88 @@ void TestUnload(Fixture& f) {
     CHECK(item2 && SUCCEEDED(InvokeVerb(f.folder.Get(), item2.get(), "bogus", L"unload")));
     CHECK(!GetModuleHandleW(path2.c_str()));
 
-    // The extension never unloads itself.
+    // The extension never unloads itself, and pinned modules stay.
     auto self = Parse(f.folder.Get(), f.dllPath);
     CHECK(self && SUCCEEDED(InvokeVerb(f.folder.Get(), self.get(), "unload", nullptr)));
     CHECK(GetModuleHandleW(f.dllPath.c_str()));
+    auto shell32 = Parse(f.folder.Get(), ModulePath(GetModuleHandleW(L"shell32.dll")));
+    CHECK(shell32 && SUCCEEDED(InvokeVerb(f.folder.Get(), shell32.get(), "unload", nullptr)));
+    CHECK(GetModuleHandleW(L"shell32.dll"));
 
     // A stale item whose address now holds another module unloads nothing.
     const std::wstring path3 = NextUnloadedSystemDll();
     HMODULE other = LoadLibraryW(path3.c_str());
     CHECK(other);
-    wchar_t kernel32[MAX_PATH] = {};
-    GetModuleFileNameW(GetModuleHandleW(L"kernel32.dll"), kernel32, ARRAYSIZE(kernel32));
-    auto stale = MakeRawItem(Pidl::kSignature, Pidl::kVersion, kernel32, (wcslen(kernel32) + 1) * sizeof(wchar_t));
-    const UINT64 otherBase = reinterpret_cast<UINT64>(other);
-    std::memcpy(stale.data() + sizeof(USHORT) + offsetof(Pidl::PidlData, baseAddress), &otherBase, sizeof(otherBase));
+    const std::wstring kernel32 = ModulePath(GetModuleHandleW(L"kernel32.dll"));
+    auto stale = MakeRawItem(Pidl::kSignature, Pidl::kVersion, kernel32.c_str(), (kernel32.size() + 1) * sizeof(wchar_t));
+    SetField(stale, offsetof(Pidl::PidlData, baseAddress), reinterpret_cast<UINT64>(other));
     CHECK(SUCCEEDED(InvokeVerb(f.folder.Get(), AsItem(stale), "unload", nullptr)));
     CHECK(GetModuleHandleW(path3.c_str()) == other);
+    // So does an item of an earlier load at the same address.
+    auto otherItem = Parse(f.folder.Get(), path3);
+    CHECK(otherItem);
+    if (otherItem) {
+        auto earlier = MakeRawItem(Pidl::kSignature, Pidl::kVersion, path3.c_str(), (path3.size() + 1) * sizeof(wchar_t));
+        SetField(earlier, offsetof(Pidl::PidlData, baseAddress), reinterpret_cast<UINT64>(other));
+        SetField(earlier, offsetof(Pidl::PidlData, loadTime), DataOf(otherItem.get()).loadTime - 1);
+        CHECK(SUCCEEDED(InvokeVerb(f.folder.Get(), AsItem(earlier), "unload", nullptr)));
+        CHECK(GetModuleHandleW(path3.c_str()) == other);
+    }
     FreeLibrary(other);
+}
+
+void TestUnloadedModules(Fixture& f) {
+    const std::wstring path = NextUnloadedSystemDll();
+    HMODULE module = LoadLibraryW(path.c_str());
+    auto loadedItem = Parse(f.folder.Get(), path);
+    CHECK(module && loadedItem);
+    if (!module || !loadedItem) {
+        return;
+    }
+    FreeLibrary(module);
+    CHECK(!GetModuleHandleW(path.c_str()));
+
+    // The module is still listed, dimmed, with when it unloaded and why it had loaded.
+    auto items = Enumerate(f.folder.Get());
+    auto found = FindLoad(items, f.folder.Get(), loadedItem.get());
+    CHECK(found.size() == 1);
+    if (found.size() != 1) {
+        return;
+    }
+    PCUITEMID_CHILD unloaded = found.front();
+    CHECK(f.folder->CompareIDs(SHCIDS_ALLFIELDS, unloaded, loadedItem.get()) != S_OK);
+    CHECK(IsUnloaded(f.folder.Get(), unloaded));
+    CHECK(Details(f.folder.Get(), unloaded, L"Loaded") == Details(f.folder.Get(), loadedItem.get(), L"Loaded"));
+    CHECK(Details(f.folder.Get(), unloaded, L"Load reason") == L"LoadLibrary");
+    CHECK(EqualsIgnoreCase(Details(f.folder.Get(), unloaded, L"Loaded by"), FileNameOf(ModulePath(nullptr))));
+    CHECK(Details(f.folder.Get(), unloaded, L"References").empty());
+    SFGAOF attributes = 0;
+    CHECK(SUCCEEDED(f.folder->GetAttributesOf(1, &unloaded, &attributes)) &&
+        attributes == (kItemAttributes | SFGAO_GHOSTED));
+    CHECK(!CanUnload(f.folder.Get(), unloaded));
+
+    // Its parsing name tells it apart from later loads of the module.
+    const std::wstring parsingName = ParsingNameOf(f.folder.Get(), unloaded);
+    CHECK(parsingName.size() > path.size() && parsingName[path.size()] == L'|');
+    auto parsed = Parse(f.folder.Get(), parsingName);
+    CHECK(parsed && f.folder->CompareIDs(SHCIDS_ALLFIELDS, parsed.get(), unloaded) == S_OK);
+    CHECK(!Parse(f.folder.Get(), path));
+
+    // Loaded again, right away and likely at the same address, the module is another item.
+    module = LoadLibraryW(path.c_str());
+    auto reloaded = Parse(f.folder.Get(), path);
+    CHECK(reloaded && f.folder->CompareIDs(SHCIDS_CANONICALONLY, reloaded.get(), unloaded) != S_OK);
+    items = Enumerate(f.folder.Get());
+    CHECK(FindLoad(items, f.folder.Get(), loadedItem.get()).size() == 1);
+    if (reloaded) {
+        auto current = FindLoad(items, f.folder.Get(), reloaded.get());
+        CHECK(current.size() == 1 && !IsUnloaded(f.folder.Get(), current.front()));
+        // A selection is dimmed only if all of it is.
+        PCUITEMID_CHILD both[] = { unloaded, reloaded.get() };
+        attributes = 0;
+        CHECK(SUCCEEDED(f.folder->GetAttributesOf(2, both, &attributes)) && !(attributes & SFGAO_GHOSTED));
+    }
+    FreeLibrary(module);
 }
 
 void TestDropLoadsModules(Fixture& f) {
@@ -756,41 +1148,51 @@ void TestDropAcceptsOnlyFiles(Fixture& f) {
     CHECK(!WaitFor([&] { return GetModuleHandleW(movedPath.c_str()) != nullptr; }, 500));
 }
 
-void TestRefreshFollowsViewLifetime(Fixture& f) {
-    // Notifications arrive about 700 ms after a module load: the view waits 200 ms for the burst of loads to
-    // end, and the shell batches notifications for about 500 ms more, merging duplicates.
-    constexpr DWORD kExpectOne = 2500;
+void TestViewNotifications(Fixture& f) {
+    // Notifications arrive about 700 ms after a module loads: the view waits 200 ms for the burst of loads to
+    // end, and the shell batches notifications for about 500 ms more.
+    constexpr DWORD kExpectSome = 2500;
     constexpr DWORD kExpectNone = 1500;
 
     ChangeWatcher watcher(f.folderPidl.get());
     CHECK(watcher.IsRegistered());
-    std::vector<wil::unique_hmodule> loaded;
+    std::vector<std::pair<std::wstring, wil::unique_hmodule>> loaded;
     auto loadNext = [&] {
-        loaded.emplace_back(LoadLibraryW(NextUnloadedSystemDll().c_str()));
-        CHECK(loaded.back());
+        std::wstring path = NextUnloadedSystemDll();
+        wil::unique_hmodule module(LoadLibraryW(path.c_str()));
+        CHECK(module);
+        loaded.emplace_back(std::move(path), std::move(module));
     };
 
     // Without a view, nothing listens for module loads.
-    watcher.Count(500);
+    watcher.Collect(500);
     loadNext();
-    CHECK(watcher.Count(kExpectNone) == 0);
+    CHECK(watcher.Collect(kExpectNone).empty());
 
     ComPtr<IShellView> view;
     CHECK(SUCCEEDED(f.folder->CreateViewObject(nullptr, IID_PPV_ARGS(&view))));
-    watcher.Count(kExpectNone);
+    watcher.Collect(kExpectNone);
 
+    // Each module that loads is added.
     loadNext();
     loadNext();
     loadNext();
-    CHECK(watcher.Count(kExpectOne) == 1);
+    auto notifications = watcher.Collect(kExpectSome);
+    for (size_t i = 1; i < loaded.size(); ++i) {
+        CHECK(HasNotification(f, notifications, SHCNE_CREATE, loaded[i].first));
+    }
+    CHECK(std::ranges::none_of(notifications, [](const Notification& n) { return n.event == SHCNE_UPDATEDIR; }));
 
+    // A module that unloads stays, as its unloaded item.
+    const std::wstring unloadedPath = loaded.back().first;
     loaded.pop_back();
-    CHECK(watcher.Count(kExpectOne) == 1);
+    notifications = watcher.Collect(kExpectSome);
+    CHECK(HasNotification(f, notifications, SHCNE_RENAMEITEM, unloadedPath));
 
-    // Once the view is gone, module loads no longer cause refreshes.
+    // Once the view is gone, module loads no longer cause notifications.
     view.Reset();
     loadNext();
-    CHECK(watcher.Count(kExpectNone) == 0);
+    CHECK(watcher.Collect(kExpectNone).empty());
 }
 
 void TestRegistration(Fixture& f) {
@@ -855,15 +1257,19 @@ constexpr Test kTests[] = {
     { "MalformedItemsAreRejected", TestMalformedItemsAreRejected },
     { "DisplayNamesAndParsing", TestDisplayNamesAndParsing },
     { "Columns", TestColumns },
+    { "Icons", TestIcons },
+    { "LoadedBy", TestLoadedBy },
     { "Sorting", TestSorting },
     { "SlowColumnsAreThreadSafe", TestSlowColumnsAreThreadSafe },
     { "PropertyKeys", TestPropertyKeys },
-    { "Icons", TestIcons },
+    { "DataObject", TestDataObject },
     { "ContextMenu", TestContextMenu },
+    { "ReferenceCounts", TestReferenceCounts },
     { "Unload", TestUnload },
+    { "UnloadedModules", TestUnloadedModules },
     { "DropLoadsModules", TestDropLoadsModules },
     { "DropAcceptsOnlyFiles", TestDropAcceptsOnlyFiles },
-    { "RefreshFollowsViewLifetime", TestRefreshFollowsViewLifetime },
+    { "ViewNotifications", TestViewNotifications },
     { "Registration", TestRegistration },
 };
 } // namespace
@@ -887,8 +1293,7 @@ int wmain(int argc, wchar_t** argv) {
             return 2;
         }
         // The loader reports the path with its own casing; use that so comparisons are exact.
-        GetModuleFileNameW(GetModuleHandleW(dllPath), dllPath, ARRAYSIZE(dllPath));
-        f.dllPath = dllPath;
+        f.dllPath = ModulePath(GetModuleHandleW(dllPath));
 
         // The folder needs a real, otherwise quiet location for its parsing names and change notifications.
         wchar_t tempDir[MAX_PATH] = {};

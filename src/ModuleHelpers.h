@@ -1,49 +1,73 @@
 #pragma once
+#include "Signature.h"
+
 #include <optional>
 #include <vector>
 #include <string>
 #include <windows.h>
+#include <objidl.h>
 
 // The modules of the current process: the one that hosts the folder, usually explorer.exe.
 namespace ModuleHelpers {
 
+// One load of a module.
 struct ModuleInfo {
     std::wstring path;
     void* baseAddress;
     DWORD size;
+    // When it loaded, as a UTC FILETIME (ModuleHistory::LoadTimeOf).
+    UINT64 loadTime;
 };
 
+// The modules loaded in this process right now.
+std::vector<ModuleInfo> GetLoadedModules();
+
+// The loaded module with this full path, or nullopt if there is none or the path is relative.
+std::optional<ModuleInfo> FindLoadedModule(const std::wstring& path);
+
+// What the module's file says about it.
 struct ImageInfo {
     std::wstring companyName;
     std::wstring description;
     std::wstring fileVersion;
     std::wstring machineType;
+    // Whether the file has icon resources. The first one is the file's own icon.
+    bool hasIcon;
 };
 
-/// @brief Loads modules into this process, skipping those that are already loaded. They stay loaded.
-/// @param paths Fully qualified module file paths.
-/// @param owner Window to own the message about modules that could not load; may be null or already destroyed.
-void LoadModules(const std::vector<std::wstring>& paths, HWND owner);
-
-/// @brief Tries to unload a module by calling FreeLibrary until it is gone. Pinned modules stay loaded.
-/// @param baseAddress The base address of the module to unload.
-/// @param expectedPath The module path that must currently be loaded at baseAddress; if another module
-/// is there, nothing is unloaded. This extension's own module is never unloaded.
-/// @return True if the module was unloaded.
-bool UnloadLibrary(void* baseAddress, const std::wstring& expectedPath);
-
-/// @brief Gets detailed information about an image file. Safe to call from any thread.
-/// @param path The full path to the image file.
-/// @param baseAddress Where the image is (or was) loaded; part of the cache key, so a file that is
-/// replaced and reloaded at another address is read again.
-/// @return Cached for the lifetime of this DLL; the reference stays valid until it unloads.
+// Reads the file of the module loaded (now or before) at baseAddress. The result is cached for the lifetime of this
+// DLL, so the reference stays valid. The address is part of the cache key: a file that is replaced and loaded again
+// at another address is read again. Slow the first time, and safe to call from any thread.
 const ImageInfo& GetImageInfo(const std::wstring& path, void* baseAddress);
 
-/// @brief Gets the modules currently loaded in this process.
-std::vector<ModuleInfo> GetLoadedModules();
+// Like GetImageInfo, but only if the file was read already; never reads it.
+const ImageInfo* FindImageInfo(const std::wstring& path, void* baseAddress);
 
-/// @brief Finds a currently loaded module by its fully qualified path.
-/// @return The module, or nullopt if path is relative or no module with that path is loaded.
-std::optional<ModuleInfo> FindLoadedModule(const std::wstring& path);
+// Checks the signature of the file, cached like GetImageInfo. Slower: it hashes the whole file.
+const Signature::Result& GetSignature(const std::wstring& path, void* baseAddress);
+
+// A data object with the files, the same one Explorer makes for them: for dragging, copying, and properties.
+HRESULT CreateFileDataObject(const std::vector<std::wstring>& paths, REFIID riid, void** ppv);
+
+// Loads the modules at these full paths, skipping those that are already loaded. They stay loaded. Errors are shown
+// in a message box owned by owner, which may be null or already destroyed.
+void LoadModules(const std::vector<std::wstring>& paths, HWND owner);
+
+enum class UnloadStatus {
+    CanUnload,
+    // It unloaded, or the module at its address is another load.
+    NotLoaded,
+    // Pinned, or imported by the process at startup: FreeLibrary doesn't unload it.
+    Pinned,
+    // This extension, whose code is running.
+    ThisExtension,
+};
+
+// Whether FreeLibrary can unload this load of a module. If it can, references receives the number of references
+// that have to be released.
+UnloadStatus CheckUnload(const ModuleInfo& module, ULONG* references = nullptr);
+
+// Calls FreeLibrary until the module unloads, if CheckUnload allows it. Returns whether it unloaded.
+bool UnloadLibrary(const ModuleInfo& module);
 
 }

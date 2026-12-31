@@ -4,7 +4,7 @@
 
 #include <wil/resource.h>
 
-// Notifications of modules loading into and unloading from this process, through the undocumented
+// Notifications of modules loading into and unloading from this process, through ntdll's
 // LdrRegisterDllNotification. Callbacks run on the thread that loads or unloads the module, with the loader lock
 // held: they must return quickly, must not load modules or wait on other threads, and should only call into
 // ntdll and kernel32.

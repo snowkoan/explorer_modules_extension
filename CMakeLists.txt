@@ -4,21 +4,26 @@ project(ExplorerModulesNamespace LANGUAGES CXX RC)
 set(CMAKE_CXX_STANDARD 23)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 
-# This has to be set before the first call to add_library() (!)
+# Link the C runtime statically, so the DLL loads into Explorer without a Visual C++ runtime installed. This has to
+# be set before the first add_library().
 set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
 
 add_library(ExplorerModulesNamespace SHARED
     src/ExplorerModulesNamespace.def
     src/dllmain.cpp
     src/DllNotification.cpp
+    src/EnumIDList.cpp
     src/FolderViewCallback.cpp
-    src/ItemContextMenu.cpp
     src/IidNames.cpp
+    src/ItemContextMenu.cpp
+    src/Loader.cpp
     src/Log.cpp
     src/ModuleFolder.cpp
     src/ModuleHelpers.cpp
+    src/ModuleHistory.cpp
+    src/ModuleIcon.cpp
     src/Pidl.cpp
-    src/EnumIDList.cpp
+    src/Signature.cpp
     resources/namespace.rc
 )
 
@@ -40,9 +45,11 @@ target_compile_definitions(ExplorerModulesNamespace PRIVATE
     STRICT_TYPED_ITEMIDS
 )
 
+# All level 4 warnings, as errors. /sdl adds security checks; /Zi and /DEBUG write symbols in every configuration,
+# for debugging Explorer.
 if (MSVC)
     target_compile_options(ExplorerModulesNamespace PRIVATE
-        /W4 /WX /sdl /wd4324 /Zi
+        /W4 /WX /sdl /Zi
     )
     target_link_options(ExplorerModulesNamespace PRIVATE
         /DEBUG
@@ -57,6 +64,8 @@ target_link_libraries(ExplorerModulesNamespace PRIVATE
     Shell32
     RuntimeObject
     Version
+    Wintrust
+    Crypt32
 )
 
 # Loads the DLL without registering it; run with: ctest --test-dir build -C Debug
