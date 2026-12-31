@@ -39,9 +39,10 @@ This project implements a virtual folder that integrates directly into Windows E
 
 1.  **Clone the repository:**
     ```powershell
-    git clone https://github.com/snowkoan/explorer_modules_extension.git
+    git clone --recursive https://github.com/snowkoan/explorer_modules_extension.git
     cd explorer_modules_extension
     ```
+    *[WIL](https://github.com/microsoft/wil) is a submodule. If you cloned without `--recursive`, run `git submodule update --init`.*
 
 2.  **Build the project:**
     ```powershell

@@ -13,7 +13,7 @@ Windows Explorer namespace extension (COM in-proc server DLL) that adds a virtua
 | **Item enumeration** | `src/EnumIDList.{h,cpp}` | `IEnumIDList` implementation returned by `EnumObjects`. Deep-clones PIDLs. |
 | **Context Menu** | `src/ItemContextMenu.{h,cpp}` | Implementation of `IContextMenu` family for right-click operations (Explore, Properties, Unload, Copy Path). |
 | **Custom PIDLs** | `src/Pidl.{h,cpp}` | Packed binary format (`'MODL'` signature) embedding module path, base address, and size. LE layout is `[cb][signature][version][baseAddress][size][path]`. Structure definition is in `Pidl.h`. |
-| **Module inspection** | `src/ModuleHelpers.{h,cpp}` | Business logic: `GetLoadedModules()`, `GetImageInfo()` (PE headers + version resources), `LoadModulesIf()`, `UnloadLibrary()`. |
+| **Module inspection** | `src/ModuleHelpers.{h,cpp}` | Business logic: `GetLoadedModules()`, `FindLoadedModule()`, `GetImageInfo()` (PE header + version resources, cached process-wide and thread-safe), `LoadModulesIf()`, `UnloadLibrary()`. |
 | **DLL notifications** | `src/DllNotification.{h,cpp}`, `src/NtDll.h` | Uses undocumented `LdrRegisterDllNotification` (ntdll) to auto-refresh the folder view when modules load/unload. `NtDll.h` contains the NT type definitions. |
 | **Diagnostics** | `src/Log.{h,cpp}`, `src/IidNames.{h,cpp}` | `OutputDebugStringW`-based logging with compile-time level filter (`kMaxLogLevel`). IID-to-name lookup for debug output. |
 
@@ -31,15 +31,17 @@ cmake --build build --config Debug
 ```
 
 - **Toolchain:** Visual Studio 2022+, CMake 3.22+, MSVC with `/W4 /WX` (warnings-as-errors).
+- **Dependencies:** [WIL](https://github.com/microsoft/wil) as a git submodule in `external/wil` (header-only; only its `include` directory is used). Clone with `--recursive` or run `git submodule update --init`; `build.bat` does this automatically.
 - **Runtime:** Static CRT (`/MT` / `/MTd`) — the DLL has no vcruntime dependency.
 - **Output:** `build\<Config>\ExplorerModulesNamespace.dll`
 - **Registration:** `regsvr32 .\build\Debug\ExplorerModulesNamespace.dll` (unregister with `/u`).
 
 ## Key Conventions
 
-- **COM via WRL:** All COM classes use `Microsoft::WRL::RuntimeClass<ClassicCom, ...>` for ref-counting and `QueryInterface`. Never raw `AddRef`/`Release` implementations.
+- **COM via WRL:** All COM classes use `Microsoft::WRL::RuntimeClass<ClassicCom, ...>` for ref-counting and `QueryInterface`. Never raw `AddRef`/`Release` implementations. When implementing a derived interface, list it with `ChainInterfaces<Derived, Base...>` so `QueryInterface` also answers for its bases (e.g. `IPersist`).
 - **HRESULT everywhere:** Every COM method returns `HRESULT`. Log failures with `Log::Write` before returning.
-- **RAII:** Use RAII wrappers for handles (see `ScopedKey` in `dllmain.cpp`). PIDLs are managed via `Pidl::Clone`/`Pidl::Free` pairs.
+- **RAII:** Prefer WIL wrappers in new code (`wil::unique_hfile`, `wil::srwlock`, `wil::unique_cotaskmem_string`, ...). Use `Pidl::UniqueAbsolute` for owned absolute PIDLs; `wil::unique_cotaskmem_ptr<ITEMIDLIST_ABSOLUTE>` drops the `__unaligned` qualifier and fails to compile under `/WX`. Older code still uses `ScopedKey` (`dllmain.cpp`) and `Pidl::Clone`/`Pidl::Free` pairs.
+- **Threading:** `GetDetailsOf` may run on view background threads for `SHCOLSTATE_SLOW` columns, so anything it touches must be thread-safe.
 - **Anonymous namespaces:** Internal-linkage helpers and constants go in anonymous namespaces, not `static`.
 - **PIDL format:** Items are identified by custom PIDLs with a `0x4C444F4D` (`MODL`) signature. Always validate with `Pidl::IsOurPidl()` before accessing data; it also checks the version and that the path is NUL-terminated within `cb`. Layout: `[cb][signature][version][baseAddress][size][path]`. Bump `Pidl::kVersion` when the layout changes.
 - **Logging:** Use `Log::Write(Log::Level::X, L"format", ...)`. Levels: `Critical`, `Error`, `Warn`, `Info`, `Trace`. Trace is compiled out by default.
@@ -53,9 +55,8 @@ cmake --build build --config Debug
 
 ## Adding a New Column
 
-1. Add a `kColumn*` constant in `src/ModuleFolder.cpp`, increment `kColumnCount`.
-2. Add a new entry to the `kColumns` table in `src/ModuleFolder.cpp` with the column title and a lambda to retrieve the formatted string value from a PIDL.
-3. Everything else (`GetDetailsOf`, `MapColumnToSCID` etc) is handled automatically by the table-driven implementation.
+1. Add an entry to the `kColumns` table in `src/ModuleFolder.cpp`: title, column state (`kTextColumn`, or `kSlowTextColumn` if it does I/O), a lambda returning the text for a PIDL, and optionally a comparator lambda (omit it to sort by the text with `StrCmpLogicalW`).
+2. Everything else (`GetDetailsOf`, `GetDefaultColumnState`, sorting in `CompareIDs`, the column count) is driven by the table.
 
 ## Testing & Debugging
 

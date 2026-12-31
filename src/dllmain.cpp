@@ -144,7 +144,7 @@ HRESULT RegisterClsid(const wchar_t* modulePath) {
 
     ScopedKey shellFolderKey;
     if (RegCreateKeyExW(classKey, L"ShellFolder", 0, nullptr, REG_OPTION_NON_VOLATILE, KEY_WRITE, nullptr, &shellFolderKey, nullptr) == ERROR_SUCCESS) {
-        SetDwordValue(shellFolderKey, L"Attributes", SFGAO_FOLDER | SFGAO_DROPTARGET);
+        SetDwordValue(shellFolderKey, L"Attributes", kFolderAttributes);
         SetDwordValue(shellFolderKey, L"FolderValueFlags", FWF_NOSUBFOLDERS);
     }
 

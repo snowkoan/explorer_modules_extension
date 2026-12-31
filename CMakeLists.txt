@@ -1,7 +1,7 @@
 cmake_minimum_required(VERSION 3.22)
 project(ExplorerModulesNamespace LANGUAGES CXX RC)
 
-set(CMAKE_CXX_STANDARD 20)
+set(CMAKE_CXX_STANDARD 23)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 
 # This has to be set before the first call to add_library() (!)
@@ -23,6 +23,13 @@ add_library(ExplorerModulesNamespace SHARED
 )
 
 target_include_directories(ExplorerModulesNamespace PRIVATE src)
+
+# WIL is header-only. Its own CMakeLists needs CMake 3.29 and builds its tests, so only use its headers.
+set(WIL_INCLUDE_DIR ${CMAKE_CURRENT_SOURCE_DIR}/external/wil/include)
+if (NOT EXISTS ${WIL_INCLUDE_DIR}/wil/resource.h)
+    message(FATAL_ERROR "WIL submodule is missing. Run: git submodule update --init")
+endif()
+target_include_directories(ExplorerModulesNamespace SYSTEM PRIVATE ${WIL_INCLUDE_DIR})
 
 target_compile_features(ExplorerModulesNamespace PRIVATE cxx_std_20)
 

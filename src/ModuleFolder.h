@@ -3,9 +3,6 @@
 #include <windows.h>
 #include <shlobj.h>
 #include <wrl.h>
-#include <map>
-#include <string>
-#include "ModuleHelpers.h"
 
 // {6B4E2E3B-3D6B-4D4E-9A1C-0F0C8D8E8F11}
 static const CLSID CLSID_ModuleFolder =
@@ -19,12 +16,17 @@ static constexpr wchar_t kModuleFolderClassName[] = L"ExplorerModulesNamespace.M
 // GUID: {20D04FE0-3AEA-1069-A2D8-08002B30309D}
 static constexpr wchar_t kNamespaceParentParsingName[] = L"::{20D04FE0-3AEA-1069-A2D8-08002B30309D}";
 
+// Attributes of the folder itself. Explorer reads them from the registry (written by DllRegisterServer)
+// without loading the DLL, and GetAttributesOf returns them when asked about the folder.
+static constexpr SFGAOF kFolderAttributes = SFGAO_FOLDER | SFGAO_DROPTARGET;
+
+// ChainInterfaces makes QueryInterface answer for each base interface too, from a single vtable.
 class ModuleFolder final
     : public Microsoft::WRL::RuntimeClass<Microsoft::WRL::RuntimeClassFlags<Microsoft::WRL::ClassicCom>,
-        IShellFolder, // Communication channel between Explorer and the namespace extension
-        IShellFolder2, // Extended IShellFolder with more features
-        IPersistFolder, // Required for namespace extension initialization
-        IPersistFolder2,
+        // Communication channel between Explorer and the namespace extension
+        Microsoft::WRL::ChainInterfaces<IShellFolder2, IShellFolder>,
+        // Required for namespace extension initialization
+        Microsoft::WRL::ChainInterfaces<IPersistFolder2, IPersistFolder, IPersist>,
         IShellFolderViewCB,
         IDropTarget> {
 public:
@@ -94,16 +96,9 @@ public:
     // IShellFolderViewCB
     IFACEMETHODIMP MessageSFVCB(UINT msg, WPARAM wParam, LPARAM lParam) override;
 
-    const ModuleHelpers::ImageInfo& GetImageInfo(const std::wstring& path) {
-        auto it = imageInfoCache_.find(path);
-        if (it == imageInfoCache_.end()) {
-            it = imageInfoCache_.emplace(path, ModuleHelpers::GetImageInfo(path)).first;
-        }
-        return it->second;
-    }
-
 private:
     PIDLIST_ABSOLUTE rootPidl_ = nullptr;
     bool canDrop_ = false;
-    std::map<std::wstring, ModuleHelpers::ImageInfo> imageInfoCache_;
+    // From SFVM_WINDOWCREATED. There is no public "destroyed" message, so check IsWindow before use.
+    HWND viewWindow_ = nullptr;
 };

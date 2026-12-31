@@ -2,15 +2,60 @@
 #include "Log.h"
 #include <windows.h>
 #include <psapi.h>
+#include <shlwapi.h>
 #include <strsafe.h>
+#include <wil/resource.h>
+#include <map>
+#include <utility>
 
 EXTERN_C IMAGE_DOS_HEADER __ImageBase;
 
 namespace ModuleHelpers {
+namespace {
 
-ImageInfo GetImageInfo(const std::wstring& path) {
+// Reads only the PE signature and file header rather than mapping the whole image.
+std::wstring ReadMachineType(const std::wstring& path) {
+    wil::unique_hfile file(CreateFileW(path.c_str(), GENERIC_READ,
+        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING, 0, nullptr));
+    if (!file) {
+        return L"Unknown";
+    }
+
+    IMAGE_DOS_HEADER dosHeader = {};
+    DWORD bytesRead = 0;
+    if (!ReadFile(file.get(), &dosHeader, sizeof(dosHeader), &bytesRead, nullptr) || bytesRead != sizeof(dosHeader) ||
+        dosHeader.e_magic != IMAGE_DOS_SIGNATURE || dosHeader.e_lfanew <= 0) {
+        return L"Unknown";
+    }
+
+    struct {
+        DWORD signature;
+        IMAGE_FILE_HEADER fileHeader;
+    } ntHeader = {};
+    LARGE_INTEGER offset = {};
+    offset.QuadPart = dosHeader.e_lfanew;
+    if (!SetFilePointerEx(file.get(), offset, nullptr, FILE_BEGIN) ||
+        !ReadFile(file.get(), &ntHeader, sizeof(ntHeader), &bytesRead, nullptr) || bytesRead != sizeof(ntHeader) ||
+        ntHeader.signature != IMAGE_NT_SIGNATURE) {
+        return L"Unknown";
+    }
+
+    switch (ntHeader.fileHeader.Machine) {
+    case IMAGE_FILE_MACHINE_I386: return L"x86";
+    case IMAGE_FILE_MACHINE_AMD64: return L"x64";
+    case IMAGE_FILE_MACHINE_ARM: return L"ARM";
+    case IMAGE_FILE_MACHINE_ARM64: return L"ARM64";
+    default: {
+        wchar_t buf[32];
+        StringCchPrintfW(buf, ARRAYSIZE(buf), L"0x%04X", ntHeader.fileHeader.Machine);
+        return buf;
+    }
+    }
+}
+
+ImageInfo ReadImageInfo(const std::wstring& path) {
     ImageInfo info;
-    info.machineType = L"Unknown";
+    info.machineType = ReadMachineType(path);
 
     // Version Info
     DWORD handle = 0;
@@ -62,50 +107,32 @@ ImageInfo GetImageInfo(const std::wstring& path) {
         }
     }
 
-    // Machine Type - Read PE Header
-    HANDLE hFile = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, 0, nullptr);
-    if (hFile != INVALID_HANDLE_VALUE) {
-        LARGE_INTEGER liSize;
-        if (GetFileSizeEx(hFile, &liSize) && liSize.QuadPart > sizeof(IMAGE_DOS_HEADER)) {
-            HANDLE hMap = CreateFileMappingW(hFile, nullptr, PAGE_READONLY, 0, 0, nullptr);
-            if (hMap) {
-                void* pBase = MapViewOfFile(hMap, FILE_MAP_READ, 0, 0, 0);
-                if (pBase) {
-                    PIMAGE_DOS_HEADER dosHeader = (PIMAGE_DOS_HEADER)pBase;
-                    if (dosHeader->e_magic == IMAGE_DOS_SIGNATURE) {
-                        // Check if e_lfanew is within bounds
-                        if (dosHeader->e_lfanew > 0 && 
-                            dosHeader->e_lfanew < liSize.QuadPart - sizeof(IMAGE_NT_HEADERS)) {
-                            
-                            PIMAGE_NT_HEADERS ntHeaders = (PIMAGE_NT_HEADERS)((BYTE*)pBase + dosHeader->e_lfanew);
-                            if (ntHeaders->Signature == IMAGE_NT_SIGNATURE) {
-                                switch (ntHeaders->FileHeader.Machine) {
-                                case IMAGE_FILE_MACHINE_I386: info.machineType = L"x86"; break;
-                                case IMAGE_FILE_MACHINE_AMD64: info.machineType = L"x64"; break;
-                                case IMAGE_FILE_MACHINE_ARM: info.machineType = L"ARM"; break;
-                                case IMAGE_FILE_MACHINE_ARM64: info.machineType = L"ARM64"; break;
-                                default: {
-                                    wchar_t buf[32];
-                                    StringCchPrintfW(buf, ARRAYSIZE(buf), L"0x%04X", ntHeaders->FileHeader.Machine);
-                                    info.machineType = buf;
-                                    break;
-                                }
-                                }
-                            }
-                        }
-                    }
-                    UnmapViewOfFile(pBase);
-                }
-                CloseHandle(hMap);
-            }
-        }
-        CloseHandle(hFile);
-    }
-
     return info;
 }
 
-int LoadModulesIf(const std::vector<std::wstring>& paths) {
+// Entries are never removed, so references into the map stay valid while the DLL is loaded.
+wil::srwlock g_imageInfoLock;
+std::map<std::pair<std::wstring, uintptr_t>, ImageInfo> g_imageInfoCache;
+
+} // namespace
+
+const ImageInfo& GetImageInfo(const std::wstring& path, void* baseAddress) {
+    auto key = std::make_pair(path, reinterpret_cast<uintptr_t>(baseAddress));
+    {
+        auto lock = g_imageInfoLock.lock_shared();
+        auto it = g_imageInfoCache.find(key);
+        if (it != g_imageInfoCache.end()) {
+            return it->second;
+        }
+    }
+
+    // Read without holding the lock: this is file I/O, and slow columns are fetched on several threads.
+    ImageInfo info = ReadImageInfo(path);
+    auto lock = g_imageInfoLock.lock_exclusive();
+    return g_imageInfoCache.try_emplace(std::move(key), std::move(info)).first->second;
+}
+
+int LoadModulesIf(const std::vector<std::wstring>& paths, HWND owner) {
     int loadedCount = 0;
     for (const auto& path : paths) {
         if (GetModuleHandleW(path.c_str())) {
@@ -114,14 +141,16 @@ int LoadModulesIf(const std::vector<std::wstring>& paths) {
         }
 
         // We're not calling FreeLibrary on purpose.
-        HMODULE module = LoadLibraryW(path.c_str());
+        // Search the module's own directory for its dependencies, but not the current directory or PATH.
+        HMODULE module = LoadLibraryExW(path.c_str(), nullptr,
+            LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_DEFAULT_DIRS);
         if (!module) {
             DWORD error = GetLastError();
             Log::Write(Log::Level::Error, L"LoadLibrary failed: %s (%lu)", path.c_str(), error);
             wchar_t message[1024] = {};
             StringCchPrintfW(message, ARRAYSIZE(message),
                 L"LoadLibrary failed.\nPath: %s\nError: %lu", path.c_str(), error);
-            MessageBoxW(nullptr, message, L"Explorer Modules", MB_ICONERROR | MB_OK);
+            MessageBoxW(IsWindow(owner) ? owner : nullptr, message, L"Explorer Modules", MB_ICONERROR | MB_OK);
             continue;
         }
         Log::Write(Log::Level::Info, L"LoadLibrary succeeded: %s", path.c_str());
@@ -215,6 +244,25 @@ std::vector<ModuleInfo> GetLoadedModules() {
     }
 
     return items;
+}
+
+std::optional<ModuleInfo> FindLoadedModule(const std::wstring& path) {
+    // A bare file name would make GetModuleHandleW pick one of possibly several modules with that name.
+    if (PathIsRelativeW(path.c_str())) {
+        return std::nullopt;
+    }
+    HMODULE module = GetModuleHandleW(path.c_str());
+    if (!module) {
+        return std::nullopt;
+    }
+
+    wchar_t loadedPath[MAX_PATH] = {};
+    MODULEINFO info = {};
+    if (!GetModuleFileNameW(module, loadedPath, ARRAYSIZE(loadedPath)) ||
+        !GetModuleInformation(GetCurrentProcess(), module, &info, sizeof(info))) {
+        return std::nullopt;
+    }
+    return ModuleInfo{loadedPath, info.lpBaseOfDll, info.SizeOfImage};
 }
 
 }

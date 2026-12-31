@@ -2,6 +2,7 @@
 
 #include <windows.h>
 #include <shlobj.h>
+#include <wil/resource.h>
 #include <string>
 
 // PIDL = Pointer to an ID list - opaque data used by our extension and Explorer to identify items.
@@ -26,6 +27,10 @@ struct PidlData {
 #pragma pack(pop)
 
 static_assert(sizeof(PidlData) == 18, "PidlData size mismatch");
+
+// Owns an absolute PIDL. Keeps the __unaligned qualifier of PIDLIST_ABSOLUTE, which
+// wil::unique_cotaskmem_ptr<ITEMIDLIST_ABSOLUTE> would drop.
+using UniqueAbsolute = wil::unique_any<PIDLIST_ABSOLUTE, decltype(&::ILFree), ::ILFree>;
 
 PIDLIST_ABSOLUTE CreateRoot();
 PIDLIST_RELATIVE CreateFromPath(const std::wstring& path, void* baseAddress, DWORD size);

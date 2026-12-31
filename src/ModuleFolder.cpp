@@ -12,23 +12,14 @@
 #include <shellapi.h>
 #include <shlwapi.h>
 #include <strsafe.h>
+#include <wil/resource.h>
+#include <exception>
+#include <thread>
 #include <vector>
-#include <array>
-#include <functional>
 
 using Microsoft::WRL::ComPtr;
 
 namespace {
-constexpr UINT kColumnName = 0;
-constexpr UINT kColumnBase = 1;
-constexpr UINT kColumnSize = 2;
-constexpr UINT kColumnPath = 3;
-constexpr UINT kColumnCompany = 4;
-constexpr UINT kColumnVersion = 5;
-constexpr UINT kColumnMachine = 6;
-constexpr UINT kColumnDescription = 7;
-constexpr UINT kColumnCount = 8;
-
 HRESULT MakeStrRet(const wchar_t* value, STRRET* result) {
     if (!result) {
         return E_POINTER;
@@ -43,53 +34,78 @@ HRESULT MakeStrRet(const wchar_t* value, STRRET* result) {
     return S_OK;
 }
 
+template <typename T>
+int CompareValues(T a, T b) {
+    return (a > b) - (a < b);
+}
+
+// Identity of an item: module paths are unique among loaded modules, file names are not.
+int ComparePaths(PCUIDLIST_RELATIVE pidl1, PCUIDLIST_RELATIVE pidl2) {
+    auto path1 = Pidl::GetPath(pidl1);
+    auto path2 = Pidl::GetPath(pidl2);
+    return CompareStringOrdinal(path1.c_str(), -1, path2.c_str(), -1, TRUE) - CSTR_EQUAL;
+}
+
+// CompareIDs returns the sign of the comparison in the HRESULT code.
+HRESULT CompareResult(int result) {
+    return MAKE_HRESULT(SEVERITY_SUCCESS, 0, static_cast<USHORT>(static_cast<short>(CompareValues(result, 0))));
+}
+
+const ModuleHelpers::ImageInfo& ImageInfoOf(PCUIDLIST_RELATIVE pidl) {
+    return ModuleHelpers::GetImageInfo(Pidl::GetPath(pidl), Pidl::GetBaseAddress(pidl));
+}
+
 struct ColumnDef {
-    UINT id;
     const wchar_t* title;
-    // Returns formatted string for the column
-    std::function<HRESULT(PCUIDLIST_RELATIVE, STRRET*, ModuleFolder&)> getDetails;
+    SHCOLSTATEF state;
+    std::wstring (*getText)(PCUIDLIST_RELATIVE pidl);
+    // Sort order; nullptr sorts by getText.
+    int (*compare)(PCUIDLIST_RELATIVE pidl1, PCUIDLIST_RELATIVE pidl2);
 };
 
+constexpr SHCOLSTATEF kTextColumn = SHCOLSTATE_TYPE_STR | SHCOLSTATE_ONBYDEFAULT;
+// These read the image file, so the view should fetch them off the UI thread.
+constexpr SHCOLSTATEF kSlowTextColumn = kTextColumn | SHCOLSTATE_SLOW;
+
 // Column definitions table
-const std::array<ColumnDef, kColumnCount> kColumns = {{
-    { kColumnName, L"Name", [](PCUIDLIST_RELATIVE pidl, STRRET* ret, ModuleFolder&) {
-        auto path = Pidl::GetPath(pidl);
-        const wchar_t* base = PathFindFileNameW(path.c_str());
-        return MakeStrRet(base, ret);
+constexpr ColumnDef kColumns[] = {
+    { L"Name", kTextColumn, [](PCUIDLIST_RELATIVE pidl) {
+        return std::wstring(PathFindFileNameW(Pidl::GetPath(pidl).c_str()));
     }},
-    { kColumnBase, L"Base Address", [](PCUIDLIST_RELATIVE pidl, STRRET* ret, ModuleFolder&) {
-        void* addr = Pidl::GetBaseAddress(pidl);
+    { L"Base Address", kTextColumn, [](PCUIDLIST_RELATIVE pidl) {
         wchar_t text[64] = {};
-        StringCchPrintfW(text, ARRAYSIZE(text), L"0x%p", addr);
-        return MakeStrRet(text, ret);
+        StringCchPrintfW(text, ARRAYSIZE(text), L"0x%p", Pidl::GetBaseAddress(pidl));
+        return std::wstring(text);
+    }, [](PCUIDLIST_RELATIVE pidl1, PCUIDLIST_RELATIVE pidl2) {
+        return CompareValues(reinterpret_cast<uintptr_t>(Pidl::GetBaseAddress(pidl1)),
+            reinterpret_cast<uintptr_t>(Pidl::GetBaseAddress(pidl2)));
     }},
-    { kColumnSize, L"Size", [](PCUIDLIST_RELATIVE pidl, STRRET* ret, ModuleFolder&) {
+    { L"Size", kTextColumn, [](PCUIDLIST_RELATIVE pidl) {
         DWORD size = Pidl::GetSize(pidl);
         wchar_t text[64] = {};
         StringCchPrintfW(text, ARRAYSIZE(text), L"0x%X (%u)", size, size);
-        return MakeStrRet(text, ret);
+        return std::wstring(text);
+    }, [](PCUIDLIST_RELATIVE pidl1, PCUIDLIST_RELATIVE pidl2) {
+        return CompareValues(Pidl::GetSize(pidl1), Pidl::GetSize(pidl2));
     }},
-    { kColumnPath, L"Path", [](PCUIDLIST_RELATIVE pidl, STRRET* ret, ModuleFolder&) {
-        auto path = Pidl::GetPath(pidl);
-        return MakeStrRet(path.c_str(), ret);
+    { L"Path", kTextColumn, [](PCUIDLIST_RELATIVE pidl) {
+        return Pidl::GetPath(pidl);
     }},
-    { kColumnCompany, L"Company", [](PCUIDLIST_RELATIVE pidl, STRRET* ret, ModuleFolder& folder) {
-        auto info = folder.GetImageInfo(Pidl::GetPath(pidl));
-        return MakeStrRet(info.companyName.c_str(), ret);
+    { L"Company", kSlowTextColumn, [](PCUIDLIST_RELATIVE pidl) {
+        return ImageInfoOf(pidl).companyName;
     }},
-    { kColumnVersion, L"Version", [](PCUIDLIST_RELATIVE pidl, STRRET* ret, ModuleFolder& folder) {
-        auto info = folder.GetImageInfo(Pidl::GetPath(pidl));
-        return MakeStrRet(info.fileVersion.c_str(), ret);
+    { L"Version", kSlowTextColumn, [](PCUIDLIST_RELATIVE pidl) {
+        return ImageInfoOf(pidl).fileVersion;
     }},
-    { kColumnMachine, L"Architecture", [](PCUIDLIST_RELATIVE pidl, STRRET* ret, ModuleFolder& folder) {
-        auto info = folder.GetImageInfo(Pidl::GetPath(pidl));
-        return MakeStrRet(info.machineType.c_str(), ret);
+    { L"Architecture", kSlowTextColumn, [](PCUIDLIST_RELATIVE pidl) {
+        return ImageInfoOf(pidl).machineType;
     }},
-    { kColumnDescription, L"Description", [](PCUIDLIST_RELATIVE pidl, STRRET* ret, ModuleFolder& folder) {
-        auto info = folder.GetImageInfo(Pidl::GetPath(pidl));
-        return MakeStrRet(info.description.c_str(), ret);
-    }}
-}};
+    { L"Description", kSlowTextColumn, [](PCUIDLIST_RELATIVE pidl) {
+        return ImageInfoOf(pidl).description;
+    }},
+};
+constexpr UINT kColumnCount = ARRAYSIZE(kColumns);
+constexpr UINT kColumnName = 0;
 
 UINT CF_SHELLIDLIST() {
     static UINT format = RegisterClipboardFormatW(CFSTR_SHELLIDLIST);
@@ -213,8 +229,31 @@ IFACEMETHODIMP ModuleFolder::GetCurFolder(PIDLIST_ABSOLUTE* pidl) {
     return S_OK;
 }
 
-IFACEMETHODIMP ModuleFolder::ParseDisplayName(HWND, IBindCtx*, LPWSTR, ULONG*, PIDLIST_RELATIVE*, ULONG*) {
-    return E_NOTIMPL;
+IFACEMETHODIMP ModuleFolder::ParseDisplayName(HWND, IBindCtx*, LPWSTR displayName, ULONG* eaten,
+    PIDLIST_RELATIVE* pidl, ULONG* attributes) {
+    if (!displayName || !pidl) {
+        return E_INVALIDARG;
+    }
+    *pidl = nullptr;
+
+    // Accepts the parsing names produced by GetDisplayNameOf: full paths of currently loaded modules.
+    auto module = ModuleHelpers::FindLoadedModule(displayName);
+    if (!module) {
+        Log::Write(Log::Level::Info, L"ParseDisplayName: no loaded module named %s", displayName);
+        return HRESULT_FROM_WIN32(ERROR_FILE_NOT_FOUND);
+    }
+    *pidl = Pidl::CreateFromPath(module->path, module->baseAddress, module->size);
+    if (!*pidl) {
+        return E_OUTOFMEMORY;
+    }
+    if (eaten) {
+        *eaten = static_cast<ULONG>(wcslen(displayName));
+    }
+    if (attributes) {
+        PCUITEMID_CHILD child = *pidl;
+        GetAttributesOf(1, &child, attributes);
+    }
+    return S_OK;
 }
 
 IFACEMETHODIMP ModuleFolder::EnumObjects(HWND, SHCONTF flags, IEnumIDList** enumIdList) {
@@ -278,59 +317,34 @@ IFACEMETHODIMP ModuleFolder::CompareIDs(LPARAM lParam, PCUIDLIST_RELATIVE pidl1,
     bool ours1 = Pidl::IsOurPidl(pidl1);
     bool ours2 = Pidl::IsOurPidl(pidl2);
 
-    // If both are ours, compare based on column
     if (ours1 && ours2) {
-        int column = static_cast<int>(lParam & 0xFFFF);
         int result = 0;
-
-        switch (column) {
-        case kColumnName:
-             {
-                 auto path1 = Pidl::GetPath(pidl1);
-                 auto path2 = Pidl::GetPath(pidl2);
-                 const wchar_t* name1 = PathFindFileNameW(path1.c_str());
-                 const wchar_t* name2 = PathFindFileNameW(path2.c_str());
-                 result = lstrcmpiW(name1, name2);
-                 if (result == 0) {
-                     // Fallback to full path to be deterministic
-                     result = lstrcmpiW(path1.c_str(), path2.c_str());
-                 }
-             }
-             break;
-        case kColumnBase:
-             {
-                 uintptr_t base1 = reinterpret_cast<uintptr_t>(Pidl::GetBaseAddress(pidl1));
-                 uintptr_t base2 = reinterpret_cast<uintptr_t>(Pidl::GetBaseAddress(pidl2));
-                 if (base1 < base2) result = -1;
-                 else if (base1 > base2) result = 1;
-             }
-             break;
-        case kColumnSize:
-            {
-                 DWORD size1 = Pidl::GetSize(pidl1);
-                 DWORD size2 = Pidl::GetSize(pidl2);
-                 if (size1 < size2) result = -1;
-                 else if (size1 > size2) result = 1;
+        if (lParam & SHCIDS_ALLFIELDS) {
+            // Same path but a different address or size means the module was reloaded; reporting a difference
+            // lets a refresh replace the stale item.
+            result = ComparePaths(pidl1, pidl2);
+            if (result == 0) {
+                result = CompareValues(reinterpret_cast<uintptr_t>(Pidl::GetBaseAddress(pidl1)),
+                    reinterpret_cast<uintptr_t>(Pidl::GetBaseAddress(pidl2)));
             }
-            break;
-        case kColumnPath:
-            {
-                 auto path1 = Pidl::GetPath(pidl1);
-                 auto path2 = Pidl::GetPath(pidl2);
-                 result = lstrcmpiW(path1.c_str(), path2.c_str());
+            if (result == 0) {
+                result = CompareValues(Pidl::GetSize(pidl1), Pidl::GetSize(pidl2));
             }
-            break;
-        default:
-             {
-                 auto path1 = Pidl::GetPath(pidl1);
-                 auto path2 = Pidl::GetPath(pidl2);
-                 result = lstrcmpiW(path1.c_str(), path2.c_str());
-             }
-             break;
+        } else if (lParam & SHCIDS_CANONICALONLY) {
+            result = ComparePaths(pidl1, pidl2);
+        } else {
+            const UINT column = static_cast<UINT>(lParam & SHCIDS_COLUMNMASK);
+            if (column >= kColumnCount) {
+                return E_INVALIDARG;
+            }
+            const ColumnDef& def = kColumns[column];
+            result = def.compare ? def.compare(pidl1, pidl2)
+                                 : StrCmpLogicalW(def.getText(pidl1).c_str(), def.getText(pidl2).c_str());
+            if (result == 0) {
+                result = ComparePaths(pidl1, pidl2);
+            }
         }
-
-        short compare = static_cast<short>(result);
-        return MAKE_HRESULT(SEVERITY_SUCCESS, 0, static_cast<USHORT>(compare));
+        return CompareResult(result);
     }
 
     // If one is ours and one is not, they are different
@@ -365,15 +379,9 @@ IFACEMETHODIMP ModuleFolder::CreateViewObject(HWND, REFIID riid, void** ppv) {
         Log::Write(Log::Level::Info, L"CreateViewObject called");
         SFV_CREATE sfv = {};
         sfv.cbSize = sizeof(sfv);
-        ComPtr<IShellFolder> shellFolder;
-        HRESULT hr = QueryInterface(IID_PPV_ARGS(&shellFolder));
-        if (FAILED(hr)) {
-            Log::Write(Log::Level::Error, L"CreateViewObject QI IShellFolder failed: 0x%08X", hr);
-            return hr;
-        }
-        sfv.pshf = shellFolder.Get();
-            sfv.psfvcb = static_cast<IShellFolderViewCB*>(this);
-        hr = SHCreateShellFolderView(&sfv, reinterpret_cast<IShellView**>(ppv));
+        sfv.pshf = this;
+        sfv.psfvcb = this;
+        HRESULT hr = SHCreateShellFolderView(&sfv, reinterpret_cast<IShellView**>(ppv));
         if (!SUCCEEDED(hr)) {
             Log::Write(Log::Level::Info, L"SHCreateShellFolderView hr=0x%08X", hr);
         }
@@ -390,9 +398,9 @@ IFACEMETHODIMP ModuleFolder::GetAttributesOf(UINT cidl, PCUITEMID_CHILD_ARRAY ap
     if (!rgfInOut) {
         return E_POINTER;
     }
-    SFGAOF folderAttrs = SFGAO_FOLDER | SFGAO_BROWSABLE | SFGAO_DROPTARGET;
-    SFGAOF itemAttrs = SFGAO_STREAM | SFGAO_READONLY | SFGAO_DROPTARGET;
-    SFGAOF attrs = (cidl == 0 || !apidl) ? folderAttrs : itemAttrs;
+    // Items are not streams and have no drop target of their own; dropping on a row uses the folder's.
+    SFGAOF itemAttrs = SFGAO_READONLY;
+    SFGAOF attrs = (cidl == 0 || !apidl) ? kFolderAttributes : itemAttrs;
     if (*rgfInOut) {
         *rgfInOut &= attrs;
     } else {
@@ -443,7 +451,7 @@ IFACEMETHODIMP ModuleFolder::GetUIObjectOf(HWND, UINT cidl, PCUITEMID_CHILD_ARRA
     return E_NOINTERFACE;
 }
 
-IFACEMETHODIMP ModuleFolder::GetDisplayNameOf(PCUITEMID_CHILD pidl, SHGDNF, STRRET* name) {
+IFACEMETHODIMP ModuleFolder::GetDisplayNameOf(PCUITEMID_CHILD pidl, SHGDNF flags, STRRET* name) {
     if (!pidl || !name) {
         return E_INVALIDARG;
     }
@@ -451,8 +459,23 @@ IFACEMETHODIMP ModuleFolder::GetDisplayNameOf(PCUITEMID_CHILD pidl, SHGDNF, STRR
         return E_INVALIDARG;
     }
     auto path = Pidl::GetPath(pidl);
-    const wchar_t* base = PathFindFileNameW(path.c_str());
-    return MakeStrRet(base, name);
+    if (!(flags & SHGDN_FORPARSING)) {
+        return MakeStrRet(PathFindFileNameW(path.c_str()), name);
+    }
+
+    // Parsing names must be unique, and file names are not (Explorer loads both the System32 and the
+    // WinSxS comctl32.dll), so parse by full module path. ParseDisplayName accepts the same string.
+    if ((flags & SHGDN_INFOLDER) || !rootPidl_) {
+        return MakeStrRet(path.c_str(), name);
+    }
+    wil::unique_cotaskmem_string folderName;
+    HRESULT hr = SHGetNameFromIDList(rootPidl_, SIGDN_DESKTOPABSOLUTEPARSING, folderName.put());
+    if (FAILED(hr)) {
+        Log::Write(Log::Level::Error, L"GetDisplayNameOf: folder parsing name failed: 0x%08X", hr);
+        return hr;
+    }
+    std::wstring fullName = std::wstring(folderName.get()) + L"\\" + path;
+    return MakeStrRet(fullName.c_str(), name);
 }
 
 IFACEMETHODIMP ModuleFolder::SetNameOf(HWND, PCUITEMID_CHILD, LPCWSTR, SHGDNF, PITEMID_CHILD* newPidl) {
@@ -487,7 +510,7 @@ IFACEMETHODIMP ModuleFolder::GetDefaultColumnState(UINT column, SHCOLSTATEF* sta
     if (column >= kColumnCount) {
         return E_INVALIDARG;
     }
-    *state = SHCOLSTATE_TYPE_STR | SHCOLSTATE_ONBYDEFAULT;
+    *state = kColumns[column].state;
     return S_OK;
 }
 
@@ -517,35 +540,15 @@ IFACEMETHODIMP ModuleFolder::GetDetailsOf(PCUITEMID_CHILD pidl, UINT column, SHE
         return E_INVALIDARG;
     }
 
-    return kColumns[column].getDetails(pidl, &details->str, *this);
+    return MakeStrRet(kColumns[column].getText(pidl).c_str(), &details->str);
 }
 
 IFACEMETHODIMP ModuleFolder::MapColumnToSCID(UINT column, SHCOLUMNID* pscid) {
     UNREFERENCED_PARAMETER(column);
     UNREFERENCED_PARAMETER(pscid);
-    // If we return E_NOTIMPL, Explorer falls back to GetDetailsOf, which is exactly what we want
-    // unless we implement GetDetailsEx generally.
-    // For now, disabling this mapping fixes the "empty columns" issue because GetDetailsEx is E_NOTIMPL.
-    return E_NOTIMPL; 
-    
-    /* 
-    if (!pscid) {
-        return E_POINTER;
-    }
-    switch (column) {
-    case kColumnName:
-        *pscid = PKEY_ItemNameDisplay;
-        return S_OK;
-    case kColumnBase:
-        *pscid = PKEY_ItemTypeText; // This was probably wrong anyway
-        return S_OK;
-    case kColumnSize:
-        *pscid = PKEY_Size;
-        return S_OK;
-    default:
-        return E_INVALIDARG;
-    }
-    */
+    // Mapping columns to property keys makes Explorer read them through GetDetailsEx, which is not
+    // implemented, so the columns come out empty. E_NOTIMPL makes it fall back to GetDetailsOf.
+    return E_NOTIMPL;
 }
 
 IFACEMETHODIMP ModuleFolder::DragEnter(IDataObject* dataObject, DWORD keyState, POINTL, DWORD* effect) {
@@ -634,23 +637,40 @@ IFACEMETHODIMP ModuleFolder::Drop(IDataObject* dataObject, DWORD, POINTL, DWORD*
 
     auto paths = ExtractDropPaths(dataObject);
     Log::Write(Log::Level::Info, L"Drop received %zu paths", paths.size());
-    if (!paths.empty()) {
-        int loaded = ModuleHelpers::LoadModulesIf(paths);
-        if (loaded > 0 && rootPidl_) {
-            SHChangeNotify(SHCNE_UPDATEDIR, SHCNF_IDLIST, rootPidl_, nullptr);
+    if (paths.empty()) {
+        return S_OK;
+    }
+
+    // The drag source is blocked in DoDragDrop until Drop returns, and LoadLibrary runs each module's
+    // DllMain, so load on a worker thread. The worker gets copies of what it needs and never touches this
+    // object. std::thread keeps this DLL loaded until the thread exits: the UCRT pins the module that owns
+    // the thread procedure.
+    Pidl::UniqueAbsolute folderPidl(rootPidl_ ? ILCloneFull(rootPidl_) : nullptr);
+    try {
+        std::thread([paths = std::move(paths), owner = viewWindow_, folderPidl = std::move(folderPidl)] {
+            int loaded = ModuleHelpers::LoadModulesIf(paths, owner);
+            if (loaded > 0 && folderPidl) {
+                SHChangeNotify(SHCNE_UPDATEDIR, SHCNF_IDLIST, folderPidl.get(), nullptr);
+            }
+        }).detach();
+    } catch (const std::exception&) {
+        Log::Write(Log::Level::Error, L"Drop: could not start the loader thread");
+        if (effect) {
+            *effect = DROPEFFECT_NONE;
         }
+        return E_FAIL;
     }
     return S_OK;
 }
 
 IFACEMETHODIMP ModuleFolder::MessageSFVCB(UINT msg, WPARAM wParam, LPARAM lParam) {
-    UNREFERENCED_PARAMETER(wParam);
     UNREFERENCED_PARAMETER(lParam);
-    
-    if (msg == SFVM_GETNOTIFY) {
-        Log::Write(Log::Level::Trace, L"MessageSFVCB msg=SFVM_GETNOTIFY");
+
+    if (msg == SFVM_WINDOWCREATED) {
+        viewWindow_ = reinterpret_cast<HWND>(wParam);
+        return S_OK;
     }
-    
+
     // Return E_NOTIMPL to let the default view handler process messages
     return E_NOTIMPL;
 }
