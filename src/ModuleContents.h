@@ -1,5 +1,7 @@
 #pragma once
 
+#include "CodeCheck.h"
+
 #include <windows.h>
 #include <optional>
 #include <string>
@@ -42,6 +44,9 @@ enum class Status : WORD {
     // Goes somewhere else than the function it names: something rewrote the module's import or export table in
     // memory. Hooks do that, and so do compatibility shims.
     Redirected = 4,
+    // Export: its first bytes differ from the file. Inline hooks overwrite them with a jump to their own code, so
+    // calls that get there end up somewhere else (CodeCheck.h).
+    Patched = 5,
 };
 
 // An item inside a module. Fields that don't apply to its kind are 0 or empty.
@@ -69,12 +74,16 @@ struct Entry {
     std::wstring module;
     // Import: whether it is delay-loaded, looked up on its first call rather than when the module loads.
     bool delayLoaded = false;
-    // Import, read from memory: where calls to it go, the address in its import address table entry.
+    // Import, read from memory: where calls to it go, the address in its import address table entry. Export: where
+    // calls go instead, if it is redirected, or patched with a jump that CodeCheck::JumpTarget recognizes.
     UINT64 address = 0;
-    // Import, read from memory: the full path of the loaded module that address is in; empty if it is in none.
+    // Import, Export: the full path of the loaded module that address is in; empty if it is in none.
     std::wstring target;
     // Export, Import: whether it goes where it should.
     Status status = Status::Unchecked;
+    // Section, read from memory: how many places in it differ from the file, and how many bytes in all.
+    DWORD changes = 0;
+    DWORD changedBytes = 0;
 };
 
 // The title of a list.
@@ -86,4 +95,45 @@ Entry ListEntry(List list);
 // The entries of a list, of the module that is or was loaded from path at baseAddress. A loaded module is read from
 // its memory, else from its file. nullopt if neither can be read, or the file isn't a PE file.
 std::optional<std::vector<Entry>> ReadList(const std::wstring& path, void* baseAddress, bool loaded, List list);
+
+// The exploit mitigations a module's file says it supports. Whether they are on also depends on the process.
+struct Protections {
+    bool is64Bit = false;
+    // ASLR: it can be loaded at a random address. High entropy: anywhere in the 64-bit address space, rather than in
+    // its lowest 4 GB.
+    bool aslr = false;
+    bool highEntropyAslr = false;
+    // Control Flow Guard: its indirect calls check that they go to the start of a function.
+    bool cfg = false;
+    // Compatible with CET shadow stacks, with which the processor checks that functions return where they were
+    // called from.
+    bool cet = false;
+};
+
+// Reads the module file's protections. nullopt if it can't be read, or isn't a PE file.
+std::optional<Protections> ReadProtections(const std::wstring& path);
+
+// A module's layout in memory, for its thumbnail.
+struct MemoryMap {
+    // The size of the whole module in memory.
+    DWORD imageSize = 0;
+    std::vector<Entry> sections;
+    // Read from memory: where its code differs from its file (CodeCheck.h).
+    std::vector<CodeCheck::Change> changes;
+};
+
+// Reads the layout of a module like ReadList does. nullopt if it can't be read.
+std::optional<MemoryMap> ReadMemoryMap(const std::wstring& path, void* baseAddress, bool loaded);
+
+// What was changed in a loaded module to send calls elsewhere.
+struct Hooks {
+    size_t redirectedImports = 0;
+    size_t redirectedExports = 0;
+    size_t patchedExports = 0;
+    // Places in its code that differ from the file other than at the start of exports.
+    size_t otherCodeChanges = 0;
+};
+
+// Checks the module loaded from path at baseAddress. nullopt if it isn't loaded there anymore, or can't be read.
+std::optional<Hooks> FindHooks(const std::wstring& path, void* baseAddress);
 } // namespace ModuleContents

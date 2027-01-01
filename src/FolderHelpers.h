@@ -19,6 +19,9 @@ inline constexpr SHCOLSTATEF kOptionalSlowTextColumn = kOptionalTextColumn | SHC
 
 HRESULT MakeStrRet(const wchar_t* value, STRRET* result);
 
+// An IQueryInfo, for GetUIObjectOf: the infotip that shows when the pointer rests on an item.
+HRESULT MakeInfoTip(std::wstring text, REFIID riid, void** ppv);
+
 template <typename T>
 int CompareValues(T a, T b) {
     return (a > b) - (a < b);
@@ -45,6 +48,12 @@ HRESULT ParseInside(IShellFolder* folder, PCUITEMID_CHILD item, std::wstring res
 // user chose for folders (in the same window or a new one), and several in new windows. Without a browser, each
 // folder shows selected in a window of the folder that contains it.
 HRESULT OpenFolders(IUnknown* site, const std::vector<Pidl::UniqueAbsolute>& folders);
+
+// Like OpenFolders with one folder, then selects item, one of its items, there. The browser shows the folder's view
+// later, so it selects the item once the browser shows another view than now, with items in it, or gives up after
+// a few seconds, such as when the folder opened in another window. This thread must run messages meanwhile, as
+// the view's thread does.
+HRESULT OpenFolderAndSelect(IUnknown* site, PCIDLIST_ABSOLUTE folder, PCUITEMID_CHILD item);
 
 // An address as shown in the columns: "0x" and 16 hex digits on 64-bit Windows.
 std::wstring AddressText(UINT64 address);

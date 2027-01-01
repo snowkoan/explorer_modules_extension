@@ -20,7 +20,7 @@ constexpr DWORD kSignature = 0x4C444F4D; // 'MODL'
 constexpr WORD kVersion = 2;
 
 constexpr DWORD kEntrySignature = 0x45444F4D; // 'MODE'
-constexpr WORD kEntryVersion = 2;
+constexpr WORD kEntryVersion = 3;
 
 #pragma pack(push, 1)
 struct PidlData {
@@ -49,12 +49,14 @@ struct EntryData {
     UINT64 address;
     WORD status;
     WORD delayLoaded;
+    DWORD changes;
+    DWORD changedBytes;
     // The NUL-terminated name, forwardedTo, module, and target follow.
 };
 #pragma pack(pop)
 
 static_assert(sizeof(PidlData) == 34, "PidlData is part of persisted PIDLs; its layout must not change");
-static_assert(sizeof(EntryData) == 36, "EntryData is part of persisted PIDLs; its layout must not change");
+static_assert(sizeof(EntryData) == 44, "EntryData is part of persisted PIDLs; its layout must not change");
 
 // Owned PIDLs. These keep the __unaligned qualifier of the PIDL types, which wil::unique_cotaskmem_ptr loses.
 using UniqueAbsolute = wil::unique_any<PIDLIST_ABSOLUTE, decltype(&::ILFree), ::ILFree>;

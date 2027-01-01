@@ -8,8 +8,15 @@ set(CMAKE_CXX_STANDARD_REQUIRED ON)
 # be set before the first add_library().
 set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
 
+# Control Flow Guard: indirect calls check that they go to the start of a function. Every object file linked into
+# the DLL must be compiled with it, LIEF's included, so it is set for all targets, before any is added.
+if (MSVC)
+    add_compile_options(/guard:cf)
+endif()
+
 add_library(ExplorerModulesNamespace SHARED
     src/ExplorerModulesNamespace.def
+    src/CodeCheck.cpp
     src/dllmain.cpp
     src/DllNotification.cpp
     src/EnumIDList.cpp
@@ -26,8 +33,10 @@ add_library(ExplorerModulesNamespace SHARED
     src/ModuleHelpers.cpp
     src/ModuleHistory.cpp
     src/ModuleIcon.cpp
+    src/ModuleThumbnail.cpp
     src/OpenContextMenu.cpp
     src/Pidl.cpp
+    src/Registrations.cpp
     src/Signature.cpp
     resources/namespace.rc
 )
@@ -75,12 +84,18 @@ if (MSVC)
     target_compile_options(ExplorerModulesNamespace PRIVATE
         /W4 /WX /sdl /Zi
     )
+    # /guard:cf marks the DLL as using Control Flow Guard and lists its functions, which incremental linking can't
+    # do. /CETCOMPAT marks it as working with CET shadow stacks, with which the processor checks that functions
+    # return where they were called from. Both show in the DLL's Protections column.
     # /DEBUG also stops the linker from removing unused functions (/OPT:REF) and merging identical ones (/OPT:ICF),
-    # so turn those back on for release builds. RelWithDebInfo links incrementally, which can't do either.
+    # so turn those back on for optimized builds.
     target_link_options(ExplorerModulesNamespace PRIVATE
         /DEBUG
-        $<$<CONFIG:Release,MinSizeRel>:/OPT:REF>
-        $<$<CONFIG:Release,MinSizeRel>:/OPT:ICF>
+        /guard:cf
+        /CETCOMPAT
+        /INCREMENTAL:NO
+        $<$<NOT:$<CONFIG:Debug>>:/OPT:REF>
+        $<$<NOT:$<CONFIG:Debug>>:/OPT:ICF>
     )
 endif()
 

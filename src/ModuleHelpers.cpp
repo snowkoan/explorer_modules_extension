@@ -12,11 +12,32 @@
 #include <wil/resource.h>
 #include <wil/stl.h>
 #include <wil/win32_helpers.h>
+#include <atomic>
 #include <map>
+#include <memory>
+#include <mutex>
 #include <utility>
 
 namespace ModuleHelpers {
 namespace {
+
+// A value that the first thread to ask for computes, while the others that ask meanwhile wait for it. Slow columns
+// are fetched on several threads at once, often for the same module.
+template <typename Value>
+struct Slot {
+    std::once_flag once;
+    std::atomic<bool> ready = false;
+    Value value{};
+
+    template <typename Compute>
+    const Value& Get(Compute compute) {
+        std::call_once(once, [&] {
+            value = compute();
+            ready = true;
+        });
+        return value;
+    }
+};
 
 // What was read from module files, kept for the lifetime of this DLL. Entries are never removed, so references to
 // them stay valid. The base address is part of the key, so a file that is replaced and loaded again is read again.
@@ -25,25 +46,26 @@ class FileCache {
 public:
     const Value* Find(const std::wstring& path, void* baseAddress) {
         auto lock = lock_.lock_shared();
-        const auto it = values_.find(Key(path, reinterpret_cast<uintptr_t>(baseAddress)));
-        return it != values_.end() ? &it->second : nullptr;
+        const auto it = slots_.find(Key(path, reinterpret_cast<uintptr_t>(baseAddress)));
+        return it != slots_.end() && it->second.ready ? &it->second.value : nullptr;
     }
 
     template <typename Read>
     const Value& Get(const std::wstring& path, void* baseAddress, Read read) {
-        if (const Value* value = Find(path, baseAddress)) {
-            return *value;
+        Slot<Value>* slot = nullptr;
+        {
+            auto lock = lock_.lock_exclusive();
+            slot = &slots_[Key(path, reinterpret_cast<uintptr_t>(baseAddress))];
         }
-        // Read without holding the lock: this is file I/O, and slow columns are fetched on several threads.
-        Value value = read(path);
-        auto lock = lock_.lock_exclusive();
-        return values_.try_emplace(Key(path, reinterpret_cast<uintptr_t>(baseAddress)), std::move(value)).first->second;
+        // Read without holding the lock, which other modules' reads need: this is file I/O.
+        return slot->Get([&] { return read(path); });
     }
 
 private:
     using Key = std::pair<std::wstring, uintptr_t>;
     wil::srwlock lock_;
-    std::map<Key, Value> values_;
+    // std::map doesn't move its values, so slots stay where they are while they are read.
+    std::map<Key, Slot<Value>> slots_;
 };
 
 // Reads only the PE signature and file header rather than mapping the whole image.
@@ -178,6 +200,38 @@ std::optional<ModuleInfo> GetModuleInfo(HMODULE module) {
 
 FileCache<ImageInfo> g_imageInfo;
 FileCache<Signature::Result> g_signatures;
+FileCache<std::optional<ModuleContents::Protections>> g_protections;
+
+// The hooks found in loads of modules, by base address and load time, since the last ForgetHooks.
+class HookCache {
+public:
+    std::optional<ModuleContents::Hooks> Get(const ModuleInfo& module) {
+        std::shared_ptr<HooksSlot> slot;
+        {
+            auto lock = lock_.lock_exclusive();
+            auto& found = slots_[Key(reinterpret_cast<uintptr_t>(module.baseAddress), module.loadTime)];
+            if (!found) {
+                found = std::make_shared<HooksSlot>();
+            }
+            slot = found;
+        }
+        return slot->Get([&] { return ModuleContents::FindHooks(module.path, module.baseAddress); });
+    }
+
+    // Slots being computed stay alive for the threads that wait for them; later calls start new ones.
+    void Forget() {
+        auto lock = lock_.lock_exclusive();
+        slots_.clear();
+    }
+
+private:
+    using Key = std::pair<uintptr_t, UINT64>;
+    using HooksSlot = Slot<std::optional<ModuleContents::Hooks>>;
+    wil::srwlock lock_;
+    std::map<Key, std::shared_ptr<HooksSlot>> slots_;
+};
+
+HookCache g_hooks;
 
 } // namespace
 
@@ -191,6 +245,18 @@ const ImageInfo* FindImageInfo(const std::wstring& path, void* baseAddress) {
 
 const Signature::Result& GetSignature(const std::wstring& path, void* baseAddress) {
     return g_signatures.Get(path, baseAddress, Signature::Check);
+}
+
+const std::optional<ModuleContents::Protections>& GetProtections(const std::wstring& path, void* baseAddress) {
+    return g_protections.Get(path, baseAddress, ModuleContents::ReadProtections);
+}
+
+std::optional<ModuleContents::Hooks> GetHooks(const ModuleInfo& module) {
+    return g_hooks.Get(module);
+}
+
+void ForgetHooks() {
+    g_hooks.Forget();
 }
 
 HRESULT CreateFileDataObject(const std::vector<std::wstring>& paths, REFIID riid, void** ppv) try {
@@ -325,6 +391,16 @@ std::optional<ModuleInfo> FindLoadedModule(const std::wstring& path) {
 std::optional<ModuleInfo> FindLoadedModuleNamed(const std::wstring& name) {
     HMODULE module = name.empty() ? nullptr : GetModuleHandleW(name.c_str());
     return module ? GetModuleInfo(module) : std::nullopt;
+}
+
+std::optional<ModuleInfo> FindLoadedModuleAt(UINT64 address) {
+    // Holds a reference while reading about the module, so that it can't unload meanwhile.
+    HMODULE module = nullptr;
+    if (!GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS, reinterpret_cast<LPCWSTR>(address), &module)) {
+        return std::nullopt;
+    }
+    wil::unique_hmodule reference(module);
+    return GetModuleInfo(module);
 }
 
 }

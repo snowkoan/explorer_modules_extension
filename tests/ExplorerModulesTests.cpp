@@ -13,12 +13,14 @@
 #include <shellapi.h>
 #include <shlobj.h>
 #include <shlwapi.h>
+#include <thumbcache.h>
 #include <winver.h>
 #include <wil/resource.h>
 #include <wrl.h>
 #include <algorithm>
 #include <climits>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <functional>
 #include <string>
@@ -288,8 +290,38 @@ HRESULT InvokeVerb(IShellFolder* folder, PCUITEMID_CHILD item, const char* verbA
     return InvokeVerb(folder, std::vector<PCUITEMID_CHILD>{ item }, verbA, verbW, site);
 }
 
+// The view a FakeBrowser shows. It records the items it is asked to select.
+class FakeView final
+    : public Microsoft::WRL::RuntimeClass<Microsoft::WRL::RuntimeClassFlags<Microsoft::WRL::ClassicCom>,
+        IShellView> {
+public:
+    std::vector<UniqueIdList> selected;
+
+    IFACEMETHODIMP SelectItem(PCUITEMID_CHILD item, SVSIF) override {
+        selected.emplace_back(ILClone(item));
+        return S_OK;
+    }
+    IFACEMETHODIMP GetWindow(HWND*) override { return E_NOTIMPL; }
+    IFACEMETHODIMP ContextSensitiveHelp(BOOL) override { return E_NOTIMPL; }
+    IFACEMETHODIMP TranslateAccelerator(MSG*) override { return E_NOTIMPL; }
+    IFACEMETHODIMP EnableModeless(BOOL) override { return E_NOTIMPL; }
+    IFACEMETHODIMP UIActivate(UINT) override { return E_NOTIMPL; }
+    IFACEMETHODIMP Refresh() override { return E_NOTIMPL; }
+    IFACEMETHODIMP CreateViewWindow(IShellView*, LPCFOLDERSETTINGS, IShellBrowser*, RECT*, HWND*) override {
+        return E_NOTIMPL;
+    }
+    IFACEMETHODIMP DestroyViewWindow() override { return E_NOTIMPL; }
+    IFACEMETHODIMP GetCurrentInfo(LPFOLDERSETTINGS) override { return E_NOTIMPL; }
+    IFACEMETHODIMP AddPropertySheetPages(DWORD, LPFNSVADDPROPSHEETPAGE, LPARAM) override { return E_NOTIMPL; }
+    IFACEMETHODIMP SaveViewState() override { return E_NOTIMPL; }
+    IFACEMETHODIMP GetItemObject(UINT, REFIID, void** ppv) override {
+        *ppv = nullptr;
+        return E_NOTIMPL;
+    }
+};
+
 // The shell browser of a view's window, as a context menu finds it through its site. It records where it is asked
-// to browse instead of going there.
+// to browse instead of going there, and shows a new view each time.
 class FakeBrowser final
     : public Microsoft::WRL::RuntimeClass<Microsoft::WRL::RuntimeClassFlags<Microsoft::WRL::ClassicCom>,
         IServiceProvider, IShellBrowser> {
@@ -299,6 +331,7 @@ public:
         UINT flags;
     };
     std::vector<Browse> browsed;
+    ComPtr<FakeView> view = Microsoft::WRL::Make<FakeView>();
 
     IUnknown* AsSite() {
         return static_cast<IServiceProvider*>(this);
@@ -316,6 +349,7 @@ public:
     // IShellBrowser
     IFACEMETHODIMP BrowseObject(LPCITEMIDLIST pidl, UINT flags) override {
         browsed.push_back({ UniqueIdList(ILClone(pidl)), flags });
+        view = Microsoft::WRL::Make<FakeView>();
         return S_OK;
     }
     IFACEMETHODIMP GetWindow(HWND*) override { return E_NOTIMPL; }
@@ -329,7 +363,7 @@ public:
     IFACEMETHODIMP GetViewStateStream(DWORD, IStream**) override { return E_NOTIMPL; }
     IFACEMETHODIMP GetControlWindow(UINT, HWND*) override { return E_NOTIMPL; }
     IFACEMETHODIMP SendControlMsg(UINT, UINT, WPARAM, LPARAM, LRESULT*) override { return E_NOTIMPL; }
-    IFACEMETHODIMP QueryActiveShellView(IShellView**) override { return E_NOTIMPL; }
+    IFACEMETHODIMP QueryActiveShellView(IShellView** result) override { return view.CopyTo(result); }
     IFACEMETHODIMP OnViewWindowActive(IShellView*) override { return E_NOTIMPL; }
     IFACEMETHODIMP SetToolbarItems(LPTBBUTTONSB, UINT, UINT) override { return E_NOTIMPL; }
 };
@@ -539,6 +573,87 @@ private:
     DWORD* entry_ = nullptr;
 };
 
+// Overwrites the start of a function with a jump to another one, as inline hooks, such as Detours', do.
+class CodePatch {
+public:
+    CodePatch(void* function, void* destination) : at_(static_cast<BYTE*>(function)) {
+        // jmp [rip + 0], followed by the address to jump to: a jump that reaches anywhere.
+        Bytes jump = { 0xFF, 0x25, 0, 0, 0, 0 };
+        std::memcpy(jump + 6, &destination, sizeof(destination));
+        std::memcpy(original_, at_, sizeof(original_));
+        Write(jump);
+    }
+
+    ~CodePatch() {
+        Write(original_);
+    }
+
+    static constexpr DWORD kSize = 14;
+
+private:
+    using Bytes = BYTE[kSize];
+
+    void Write(const Bytes& bytes) {
+        DWORD protection = 0;
+        VirtualProtect(at_, kSize, PAGE_EXECUTE_READWRITE, &protection);
+        std::memcpy(at_, bytes, kSize);
+        VirtualProtect(at_, kSize, protection, &protection);
+        FlushInstructionCache(GetCurrentProcess(), at_, kSize);
+    }
+
+    BYTE* at_;
+    Bytes original_ = {};
+};
+
+// Changes code that never runs: single bytes of the padding between a module's functions, which MSVC fills with
+// int3 (0xCC). A run of 16 of them can't be part of an instruction.
+class PaddingPatch {
+public:
+    // Changes count places, far enough apart to count as separate changes.
+    PaddingPatch(HMODULE module, size_t count) {
+        constexpr size_t kRun = 16;
+        constexpr ptrdiff_t kApart = 64;
+        auto base = reinterpret_cast<BYTE*>(module);
+        const IMAGE_NT_HEADERS* headers = HeadersOf(module);
+        const IMAGE_SECTION_HEADER* section = IMAGE_FIRST_SECTION(headers);
+        for (WORD i = 0; i < headers->FileHeader.NumberOfSections; ++i, ++section) {
+            if (!(section->Characteristics & IMAGE_SCN_MEM_EXECUTE)) {
+                continue;
+            }
+            BYTE* const end = base + section->VirtualAddress + section->Misc.VirtualSize;
+            for (BYTE* at = base + section->VirtualAddress; at + kRun <= end && changed_.size() < count; ++at) {
+                if (std::all_of(at, at + kRun, [](BYTE b) { return b == 0xCC; }) &&
+                    (changed_.empty() || at - changed_.back() >= kApart)) {
+                    changed_.push_back(at + kRun / 2);
+                    Write(changed_.back(), 0x90);
+                    at += kRun;
+                }
+            }
+        }
+    }
+
+    ~PaddingPatch() {
+        for (BYTE* at : changed_) {
+            Write(at, 0xCC);
+        }
+    }
+
+    size_t Count() const {
+        return changed_.size();
+    }
+
+private:
+    static void Write(BYTE* at, BYTE value) {
+        DWORD protection = 0;
+        VirtualProtect(at, 1, PAGE_EXECUTE_READWRITE, &protection);
+        *at = value;
+        VirtualProtect(at, 1, protection, &protection);
+        FlushInstructionCache(GetCurrentProcess(), at, 1);
+    }
+
+    std::vector<BYTE*> changed_;
+};
+
 void STDAPICALLTYPE IgnoreChangeNotify(LONG, UINT, LPCVOID, LPCVOID) {
 }
 
@@ -599,6 +714,81 @@ UniqueIdList AbsoluteIdOf(Fixture& f, HMODULE module) {
 
 UINT64 HexValue(const std::wstring& text) {
     return wcstoull(text.c_str(), nullptr, 16);
+}
+
+// The Hooks column of a loaded module. Listing the folder has it checked again.
+std::wstring HooksOf(Fixture& f, const std::wstring& path) {
+    Enumerate(f.folder.Get());
+    auto item = Parse(f.folder.Get(), path);
+    return item ? Details(f.folder.Get(), item.get(), L"Hooks") : L"<failed>";
+}
+
+// What shows when the pointer rests on an item, or "" if nothing does.
+std::wstring InfoTipOf(IShellFolder* folder, PCUITEMID_CHILD item) {
+    ComPtr<IQueryInfo> info;
+    wil::unique_cotaskmem_string tip;
+    if (FAILED(folder->GetUIObjectOf(nullptr, 1, &item, IID_IQueryInfo, nullptr, &info)) ||
+        FAILED(info->GetInfoTip(QITIPF_DEFAULT, &tip)) || !tip) {
+        return {};
+    }
+    return tip.get();
+}
+
+// The mode that a view of the folder starts in when the user hasn't chosen one for it, or FLVM_UNSPECIFIED if the
+// folder doesn't say. The view asks its callback, in either of two ways, which must agree.
+FOLDERLOGICALVIEWMODE DefaultViewModeOf(IShellFolder* folder) {
+    ComPtr<IShellView> view;
+    ComPtr<IShellFolderView> folderView;
+    ComPtr<IShellFolderViewCB> callback;
+    // Taking the callback out of the view is the only way to reach it; it goes back right away.
+    if (FAILED(folder->CreateViewObject(nullptr, IID_PPV_ARGS(&view))) || FAILED(view.As(&folderView)) ||
+        FAILED(folderView->SetCallback(nullptr, &callback)) || !callback) {
+        return FLVM_UNSPECIFIED;
+    }
+    ComPtr<IShellFolderViewCB> none;
+    folderView->SetCallback(callback.Get(), &none);
+    FOLDERVIEWMODE mode = FVM_AUTO;
+    ComPtr<IFolderViewSettings> settings;
+    FOLDERLOGICALVIEWMODE logicalMode = FLVM_UNSPECIFIED;
+    if (callback->MessageSFVCB(SFVM_DEFVIEWMODE, 0, reinterpret_cast<LPARAM>(&mode)) != S_OK ||
+        FAILED(callback.As(&settings)) || FAILED(settings->GetViewMode(&logicalMode)) ||
+        (mode == FVM_DETAILS) != (logicalMode == FLVM_DETAILS)) {
+        return FLVM_UNSPECIFIED;
+    }
+    return logicalMode;
+}
+
+// Where opening an item in a view's window goes: the folder it browses to, and the item it selects there once the
+// new view shows, if any.
+struct Opened {
+    UniqueIdList folder;
+    UniqueIdList selected;
+};
+
+Opened Open(IShellFolder* folder, PCUITEMID_CHILD item) {
+    Opened opened;
+    auto browser = Microsoft::WRL::Make<FakeBrowser>();
+    if (FAILED(InvokeVerb(folder, item, "open", nullptr, browser->AsSite())) || browser->browsed.size() != 1) {
+        return opened;
+    }
+    opened.folder = std::move(browser->browsed.front().pidl);
+    // It selects on a timer of this thread.
+    const auto view = browser->view;
+    if (PumpUntil([&] { return !view->selected.empty(); }, 2000)) {
+        opened.selected = std::move(view->selected.front());
+    }
+    return opened;
+}
+
+// Whether opening the item goes to the export at address: to the Exports list of the module address is in, with
+// the export selected.
+bool OpensExportAt(Fixture& f, IShellFolder* folder, PCUITEMID_CHILD item, UINT64 address) {
+    const auto opened = Open(folder, item);
+    auto list = Parse(f.folder.Get(), ModulePath(ModuleAt(address)) + L"\\Exports");
+    auto exports = BindTo(f.folder.Get(), list.get());
+    const UniqueIdList expected(list ? ILCombine(f.folderPidl.get(), list.get()) : nullptr);
+    return exports && opened.selected && SameIds(opened.folder.get(), expected.get()) &&
+        HexValue(Details(exports.Get(), opened.selected.get(), L"Address")) == address;
 }
 
 std::wstring ReadString(HKEY root, const std::wstring& key, const wchar_t* name) {
@@ -866,11 +1056,15 @@ void TestDisplayNamesAndParsing(Fixture& f) {
 
 void TestColumns(Fixture& f) {
     const wchar_t* const kTitles[] = {
-        L"Name", L"Loaded", L"Unloaded", L"Load reason", L"Loaded by", L"Signed by", L"References", L"Description",
-        L"Base Address", L"Path", L"Size", L"Company", L"Version", L"Architecture",
+        L"Name", L"Loaded", L"Unloaded", L"Load reason", L"Loaded by", L"Registered as", L"Signed by",
+        L"Protections", L"Hooks", L"References", L"Description", L"Base Address", L"Path", L"Size", L"Company",
+        L"Version", L"Architecture", L"COM classes",
     };
-    // These read the image file, so the view fetches them off the UI thread.
-    const std::wstring kSlowTitles[] = { L"Signed by", L"Description", L"Company", L"Version", L"Architecture" };
+    // These read the image file, its memory, or the registry, so the view fetches them off the UI thread.
+    const std::wstring kSlowTitles[] = {
+        L"Registered as", L"Signed by", L"Protections", L"Hooks", L"Description", L"Company", L"Version",
+        L"Architecture", L"COM classes",
+    };
     // These, and the ones after them, are only shown when the user adds them.
     const UINT firstOptional = Column(f.folder.Get(), L"Size");
     CHECK(ColumnCount(f.folder.Get()) == ARRAYSIZE(kTitles));
@@ -1237,8 +1431,6 @@ void TestModuleFolders(Fixture& f) {
     CHECK(SUCCEEDED(exports->GetAttributesOf(1, &entry, &attributes)) && attributes == 0);
     ComPtr<IShellFolder> inside;
     CHECK(FAILED(exports->BindToObject(entry, nullptr, IID_PPV_ARGS(&inside))));
-    ComPtr<IContextMenu> entryMenu;
-    CHECK(FAILED(exports->GetUIObjectOf(nullptr, 1, &entry, IID_IContextMenu, nullptr, &entryMenu)));
 
     // Items of one level aren't items of another.
     STRRET name = {};
@@ -1268,7 +1460,9 @@ void TestExports(Fixture& f) {
     if (!exports) {
         return;
     }
-    const wchar_t* const kTitles[] = { L"Name", L"Ordinal", L"Address", L"Forwarded to", L"Status", L"RVA" };
+    const wchar_t* const kTitles[] = {
+        L"Name", L"Ordinal", L"Address", L"Forwarded to", L"Status", L"Hooked to", L"RVA",
+    };
     CHECK(ColumnCount(exports.Get()) == ARRAYSIZE(kTitles));
     for (UINT column = 0; column < ARRAYSIZE(kTitles); ++column) {
         CHECK(Details(exports.Get(), nullptr, column) == kTitles[column]);
@@ -1303,6 +1497,44 @@ void TestExports(Fixture& f) {
     CHECK(forwarded > 0 && checked > 0);
 }
 
+void TestForwardedExports(Fixture& f) {
+    HMODULE kernel32 = GetModuleHandleW(L"kernel32.dll");
+    auto exports = BindTo(f.folder.Get(), Parse(f.folder.Get(), ModulePath(kernel32) + L"\\Exports").get());
+    CHECK(exports);
+    if (!exports) {
+        return;
+    }
+    // kernel32 forwards some functions to ntdll. Opening one goes where the loader resolves it.
+    auto forwarded = Parse(exports.Get(), L"AcquireSRWLockExclusive");
+    CHECK(forwarded);
+    if (!forwarded) {
+        return;
+    }
+    CHECK(EqualsIgnoreCase(Details(exports.Get(), forwarded.get(), L"Forwarded to"),
+        L"NTDLL.RtlAcquireSRWLockExclusive"));
+    CHECK(InfoTipOf(exports.Get(), forwarded.get()) == L"Forwarded to " +
+        Details(exports.Get(), forwarded.get(), L"Forwarded to") + L": this module has no code for it. The loader "
+        L"hands out that export, of another module, instead.");
+    CHECK(DefaultVerb(exports.Get(), forwarded.get()) == L"open");
+    const auto address = reinterpret_cast<UINT64>(GetProcAddress(kernel32, "AcquireSRWLockExclusive"));
+    CHECK(ModuleAt(address) == GetModuleHandleW(L"ntdll.dll"));
+    CHECK(OpensExportAt(f, exports.Get(), forwarded.get(), address));
+
+    // An export that is where it says leads nowhere else, so it has no menu.
+    auto own = Parse(exports.Get(), L"CreateFileW");
+    CHECK(own && Details(exports.Get(), own.get(), L"Forwarded to").empty());
+    PCUITEMID_CHILD ownItem = own.get();
+    ComPtr<IContextMenu> menu;
+    CHECK(own && FAILED(exports->GetUIObjectOf(nullptr, 1, &ownItem, IID_IContextMenu, nullptr, &menu)));
+
+    // Several exports open the places that those with one lead to, without selecting anything.
+    std::vector<PCUITEMID_CHILD> both = { forwarded.get(), own.get() };
+    auto browser = Microsoft::WRL::Make<FakeBrowser>();
+    CHECK(SUCCEEDED(InvokeVerb(exports.Get(), both, "open", nullptr, browser->AsSite())));
+    CHECK(browser->browsed.size() == 1);
+    CHECK(!PumpUntil([&] { return !browser->view->selected.empty(); }, 300));
+}
+
 void TestSections(Fixture& f) {
     HMODULE kernel32 = GetModuleHandleW(L"kernel32.dll");
     auto sectionsPidl = Parse(f.folder.Get(), ModulePath(kernel32) + L"\\Sections");
@@ -1311,7 +1543,9 @@ void TestSections(Fixture& f) {
     if (!sections) {
         return;
     }
-    const wchar_t* const kTitles[] = { L"Name", L"Address", L"Size", L"Access", L"RVA", L"Characteristics" };
+    const wchar_t* const kTitles[] = {
+        L"Name", L"Address", L"Size", L"Access", L"Changed", L"RVA", L"Characteristics",
+    };
     CHECK(ColumnCount(sections.Get()) == ARRAYSIZE(kTitles));
     for (UINT column = 0; column < ARRAYSIZE(kTitles); ++column) {
         CHECK(Details(sections.Get(), nullptr, column) == kTitles[column]);
@@ -1363,9 +1597,88 @@ void TestRedirectedExports(Fixture& f) {
         CHECK(item && Details(exports.Get(), item.get(), L"Status") == L"Redirected");
         CHECK(item && HexValue(Details(exports.Get(), item.get(), L"Address")) ==
             reinterpret_cast<UINT64>(dll) + outside);
+        CHECK(HooksOf(f, f.dllPath) == L"1 redirected export");
     }
     auto item = unregister();
     CHECK(item && Details(exports.Get(), item.get(), L"Status").empty());
+    CHECK(HooksOf(f, f.dllPath).empty());
+}
+
+void TestPatchedCode(Fixture& f) {
+    HMODULE dll = GetModuleHandleW(f.dllPath.c_str());
+    auto exports = BindTo(f.folder.Get(), Parse(f.folder.Get(), f.dllPath + L"\\Exports").get());
+    auto sections = BindTo(f.folder.Get(), Parse(f.folder.Get(), f.dllPath + L"\\Sections").get());
+    CHECK(exports && sections);
+    if (!exports || !sections) {
+        return;
+    }
+    // Each look reads the module's memory again.
+    auto unregister = [&] { return Parse(exports.Get(), L"DllUnregisterServer"); };
+    auto text = [&] { return Parse(sections.Get(), L".text"); };
+    CHECK(HooksOf(f, f.dllPath).empty());
+    {
+        CodePatch hook(GetProcAddress(dll, "DllUnregisterServer"), &IgnoreChangeNotify);
+        auto item = unregister();
+        CHECK(item && Details(exports.Get(), item.get(), L"Status") == L"Patched");
+        // Where the jump goes: this program. Opening the export goes there; the function isn't exported, so to the
+        // module.
+        const std::wstring program = FileNameOf(ModulePath(nullptr));
+        CHECK(item && Details(exports.Get(), item.get(), L"Hooked to") == program);
+        const std::wstring tip = item ? InfoTipOf(exports.Get(), item.get()) : L"";
+        CHECK(tip.starts_with(L"Patched: its code starts with a jump to 0x") &&
+            tip.find(L" in " + program + L", so calls") != std::wstring::npos);
+        // Sorting by Status puts it before the exports that are fine.
+        auto fine = Parse(exports.Get(), L"DllRegisterServer");
+        CHECK(item && fine && CompareCode(exports->CompareIDs(Column(exports.Get(), L"Status"), item.get(),
+            fine.get())) < 0);
+        auto browser = Microsoft::WRL::Make<FakeBrowser>();
+        CHECK(item && SUCCEEDED(InvokeVerb(exports.Get(), item.get(), "open", nullptr, browser->AsSite())));
+        auto self = AbsoluteIdOf(f, GetModuleHandleW(nullptr));
+        CHECK(browser->browsed.size() == 1 && SameIds(browser->browsed[0].pidl.get(), self.get()));
+        // The jump's address is the only change, and only its bytes differ from the file.
+        auto section = text();
+        const std::wstring changed = section ? Details(sections.Get(), section.get(), L"Changed") : L"";
+        CHECK(changed.starts_with(L"1 place, ") && wcstoul(changed.c_str() + 9, nullptr, 10) <= CodePatch::kSize);
+        CHECK(section && InfoTipOf(sections.Get(), section.get()).starts_with(L"Code.\n1 place in its code, "));
+        CHECK(HooksOf(f, f.dllPath) == L"1 patched export");
+    }
+    // Writing the same bytes back makes the page private, but it holds what the file does again.
+    auto item = unregister();
+    CHECK(item && Details(exports.Get(), item.get(), L"Status").empty());
+    CHECK(item && Details(exports.Get(), item.get(), L"Hooked to").empty());
+    CHECK(item && InfoTipOf(exports.Get(), item.get()).starts_with(L"Not hooked: "));
+    auto section = text();
+    CHECK(section && Details(sections.Get(), section.get(), L"Changed").empty());
+    CHECK(section && InfoTipOf(sections.Get(), section.get()) == L"Code.\nIts code is as in the module's file.");
+    CHECK(HooksOf(f, f.dllPath).empty());
+}
+
+void TestHooksSorting(Fixture& f) {
+    HMODULE dll = GetModuleHandleW(f.dllPath.c_str());
+    const std::wstring self = ModulePath(nullptr);
+    const std::wstring cleanPath = NextUnloadedSystemDll();
+    wil::unique_hmodule clean(LoadLibraryW(cleanPath.c_str()));
+    CHECK(clean && HooksOf(f, cleanPath).empty() && HooksOf(f, self).empty());
+
+    // The DLL has a hooked function; this program has more changes, but none of them hooks a function.
+    CodePatch hook(GetProcAddress(dll, "DllUnregisterServer"), &IgnoreChangeNotify);
+    PaddingPatch padding(GetModuleHandleW(nullptr), 3);
+    CHECK(padding.Count() == 3);
+    CHECK(HooksOf(f, f.dllPath) == L"1 patched export");
+    CHECK(HooksOf(f, self) == L"3 other code changes");
+
+    // Sorting puts the most hooked first: by hooked functions, then by other changes, then the modules without.
+    auto dllItem = Parse(f.folder.Get(), f.dllPath);
+    auto selfItem = Parse(f.folder.Get(), self);
+    auto cleanItem = Parse(f.folder.Get(), cleanPath);
+    CHECK(dllItem && selfItem && cleanItem);
+    if (!dllItem || !selfItem || !cleanItem) {
+        return;
+    }
+    const UINT hooks = Column(f.folder.Get(), L"Hooks");
+    CHECK(CompareCode(f.folder->CompareIDs(hooks, dllItem.get(), selfItem.get())) < 0);
+    CHECK(CompareCode(f.folder->CompareIDs(hooks, selfItem.get(), cleanItem.get())) < 0);
+    CHECK(CompareCode(f.folder->CompareIDs(hooks, cleanItem.get(), dllItem.get())) > 0);
 }
 
 void TestImports(Fixture& f) {
@@ -1431,15 +1744,13 @@ void TestImports(Fixture& f) {
     auto nested = Parse(f.folder.Get(), f.dllPath + L"\\Imports\\" + parsingName);
     CHECK(nested && IdCount(nested.get()) == 3);
 
-    // An import has nothing inside it. Opening it, which double-clicking does, browses to the module it goes to.
+    // An import has nothing inside it. Opening it, which double-clicking does, goes to the function it calls, in
+    // its module's exports.
     PCUITEMID_CHILD importItem = import.get();
     SFGAOF attributes = 0;
     CHECK(SUCCEEDED(imports->GetAttributesOf(1, &importItem, &attributes)) && attributes == 0);
     CHECK(DefaultVerb(imports.Get(), importItem) == L"open");
-    auto browser = Microsoft::WRL::Make<FakeBrowser>();
-    CHECK(SUCCEEDED(InvokeVerb(imports.Get(), importItem, "open", nullptr, browser->AsSite())));
-    auto target = AbsoluteIdOf(f, ModuleAt(changeNotify->address));
-    CHECK(browser->browsed.size() == 1 && SameIds(browser->browsed[0].pidl.get(), target.get()));
+    CHECK(OpensExportAt(f, imports.Get(), importItem, changeNotify->address));
 }
 
 void TestRedirectedImports(Fixture& f) {
@@ -1463,13 +1774,32 @@ void TestRedirectedImports(Fixture& f) {
             CHECK(Details(imports.Get(), import.get(), L"Status") == L"Redirected");
             CHECK(HexValue(Details(imports.Get(), import.get(), L"Address")) == replacement);
             CHECK(Details(imports.Get(), import.get(), L"Goes to") == FileNameOf(ModulePath(nullptr)));
+            const std::wstring tip = InfoTipOf(imports.Get(), import.get());
+            CHECK(tip.starts_with(L"Redirected: its import address table entry was changed, so calls go to ") &&
+                tip.find(L" in " + FileNameOf(ModulePath(nullptr)) + L" instead of to ") != std::wstring::npos &&
+                tip.ends_with(L"!SHChangeNotify."));
             // Opening it goes where its calls go.
             auto browser = Microsoft::WRL::Make<FakeBrowser>();
             CHECK(SUCCEEDED(InvokeVerb(imports.Get(), import.get(), "open", nullptr, browser->AsSite())));
             auto self = AbsoluteIdOf(f, GetModuleHandleW(nullptr));
             CHECK(browser->browsed.size() == 1 && SameIds(browser->browsed[0].pidl.get(), self.get()));
         }
+        CHECK(HooksOf(f, f.dllPath) == L"1 redirected import");
     }
+    {
+        // Hooking code often lives in memory of its own, which belongs to no module. There is nowhere to open.
+        const wil::unique_virtualalloc_ptr<void> trampoline(
+            VirtualAlloc(nullptr, 4096, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE));
+        ImportPatch hook(dll, reinterpret_cast<void*>(original), trampoline.get());
+        auto import = changeNotify();
+        CHECK(import && Details(imports.Get(), import.get(), L"Status") == L"Redirected");
+        CHECK(import && HexValue(Details(imports.Get(), import.get(), L"Goes to")) ==
+            reinterpret_cast<UINT64>(trampoline.get()));
+        CHECK(import && InfoTipOf(imports.Get(), import.get()).find(L", which is in no module instead of to ") !=
+            std::wstring::npos);
+        CHECK(import && DefaultVerb(imports.Get(), import.get()).empty());
+    }
+    CHECK(HooksOf(f, f.dllPath).empty());
     auto import = changeNotify();
     CHECK(import && Details(imports.Get(), import.get(), L"Status").empty());
     CHECK(import && HexValue(Details(imports.Get(), import.get(), L"Address")) == original);
@@ -1506,13 +1836,44 @@ void TestDelayLoadedImports(Fixture& f) {
     // Until then, its import address table entry points to code in this program that resolves it.
     CHECK(Details(imports.Get(), notCalled.get(), L"Delay-loaded") == L"Yes");
     CHECK(Details(imports.Get(), notCalled.get(), L"Status") == L"Not resolved yet");
+    CHECK(InfoTipOf(imports.Get(), notCalled.get()).starts_with(L"Not resolved yet: delay-loaded, and not called yet."));
     CHECK(ModuleAt(HexValue(Details(imports.Get(), notCalled.get(), L"Address"))) == GetModuleHandleW(nullptr));
     CHECK(Details(imports.Get(), notCalled.get(), L"Goes to") == FileNameOf(self));
-    // Opening it opens the module it imports from, which is loaded: the extension imports it too.
-    auto browser = Microsoft::WRL::Make<FakeBrowser>();
-    CHECK(SUCCEEDED(InvokeVerb(imports.Get(), notCalled.get(), "open", nullptr, browser->AsSite())));
-    auto target = AbsoluteIdOf(f, version);
-    CHECK(browser->browsed.size() == 1 && SameIds(browser->browsed[0].pidl.get(), target.get()));
+    // Opening it goes to the function it names in the module it imports from, which is loaded (the extension
+    // imports it too), or to where that module forwards it, as the loader would resolve it.
+    const auto resolved = reinterpret_cast<UINT64>(GetProcAddress(version, "VerQueryValueW"));
+    CHECK(OpensExportAt(f, imports.Get(), notCalled.get(), resolved));
+}
+
+// Resting the pointer on an item explains what its columns say about it. Exports and imports are covered with the
+// states they are in, in the tests above.
+void TestInfoTips(Fixture& f) {
+    const std::wstring kernel32 = ModulePath(GetModuleHandleW(L"kernel32.dll"));
+    auto module = BindTo(f.folder.Get(), Parse(f.folder.Get(), kernel32).get());
+    auto imports = BindTo(f.folder.Get(), Parse(f.folder.Get(), f.dllPath + L"\\Imports").get());
+    auto sections = BindTo(f.folder.Get(), Parse(f.folder.Get(), kernel32 + L"\\Sections").get());
+    CHECK(module && imports && sections);
+    if (!module || !imports || !sections) {
+        return;
+    }
+    // Each list says what it holds.
+    const auto lists = Enumerate(module.Get());
+    CHECK(lists.size() == 3);
+    for (const auto& list : lists) {
+        CHECK(!InfoTipOf(module.Get(), list.get()).empty());
+    }
+
+    // An import that goes where it should says so, and where that is.
+    auto import = Parse(imports.Get(), L"shell32.dll!SHChangeNotify");
+    const auto address = reinterpret_cast<UINT64>(GetProcAddress(GetModuleHandleW(L"shell32.dll"), "SHChangeNotify"));
+    const std::wstring tip = import ? InfoTipOf(imports.Get(), import.get()) : L"";
+    CHECK(tip.starts_with(L"Not hooked: calls go to ") && tip.ends_with(L" in " + ModuleFileNameAt(address) + L"."));
+
+    // Sections say what they usually hold, and code sections whether their code is as in the file.
+    auto text = Parse(sections.Get(), L".text");
+    auto resources = Parse(sections.Get(), L".rsrc");
+    CHECK(text && InfoTipOf(sections.Get(), text.get()).starts_with(L"Code.\n"));
+    CHECK(resources && InfoTipOf(sections.Get(), resources.get()).starts_with(L"Resources: "));
 }
 
 void TestNestedItems(Fixture& f) {
@@ -1613,7 +1974,7 @@ void TestMalformedEntriesAreRejected(Fixture& f) {
         MakeRawEntry(kSignature, kVersion, Kind::Export, 0, strings, stringBytes + 1),   // odd length
         MakeRawEntry(kSignature, kVersion, Kind::Export, 0, strings, stringBytes + 2),   // a fifth string
         MakeRawEntry(kSignature, kVersion, Kind::Export, 0, strings, 0),                 // no strings
-        withField(offsetof(Pidl::EntryData, status), 5),                                 // no such status
+        withField(offsetof(Pidl::EntryData, status), 6),                                 // no such status
         withField(offsetof(Pidl::EntryData, delayLoaded), 2),                            // neither true nor false
         MakeRawItem(Pidl::kSignature, Pidl::kVersion, strings, nameBytes),               // a module
     };
@@ -1901,6 +2262,16 @@ void TestViewNotifications(Fixture& f) {
     CHECK(watcher.Collect(kExpectNone).empty());
 }
 
+// The folders show their columns, so their views start in Details, unless the user chose otherwise for a folder.
+// The lists' views can't be created here: a view binds its folder's parent from the desktop, and a list's parent
+// is a module, which the file system folder that the test folder is in doesn't know. They are created the same way
+// as the view of the module's own folder.
+void TestDetailsView(Fixture& f) {
+    auto module = BindTo(f.folder.Get(), Parse(f.folder.Get(), ModulePath(GetModuleHandleW(L"kernel32.dll"))).get());
+    CHECK(DefaultViewModeOf(f.folder.Get()) == FLVM_DETAILS);
+    CHECK(module && DefaultViewModeOf(module.Get()) == FLVM_DETAILS);
+}
+
 void TestRegistration(Fixture& f) {
     constexpr wchar_t kScratchKey[] = L"Software\\ExplorerModulesTests.Registration";
     HMODULE dll = GetModuleHandleW(f.dllPath.c_str());
@@ -1959,6 +2330,241 @@ void TestRegistration(Fixture& f) {
     CHECK(RegDeleteTreeW(HKEY_CURRENT_USER, kScratchKey) == ERROR_SUCCESS);
 }
 
+// What a loaded module's headers say about its protections, in the words of the Protections column.
+std::wstring ProtectionsOf(HMODULE module) {
+    auto base = reinterpret_cast<const BYTE*>(module);
+    const auto& optional = HeadersOf(module)->OptionalHeader;
+    const WORD flags = optional.DllCharacteristics;
+    // CET shadow stack compatibility is a flag in the debug directory.
+    bool cet = false;
+    const auto& debug = optional.DataDirectory[IMAGE_DIRECTORY_ENTRY_DEBUG];
+    auto entries = reinterpret_cast<const IMAGE_DEBUG_DIRECTORY*>(base + debug.VirtualAddress);
+    for (DWORD i = 0; debug.VirtualAddress && i < debug.Size / sizeof(IMAGE_DEBUG_DIRECTORY); ++i) {
+        if (entries[i].Type == IMAGE_DEBUG_TYPE_EX_DLLCHARACTERISTICS && entries[i].AddressOfRawData) {
+            cet = (*reinterpret_cast<const DWORD*>(base + entries[i].AddressOfRawData) &
+                IMAGE_DLLCHARACTERISTICS_EX_CET_COMPAT) != 0;
+        }
+    }
+    std::wstring text;
+    auto add = [&](const wchar_t* part) { text += (text.empty() ? L"" : L", ") + std::wstring(part); };
+    if (flags & IMAGE_DLLCHARACTERISTICS_DYNAMIC_BASE) {
+        add(sizeof(void*) == 8 && !(flags & IMAGE_DLLCHARACTERISTICS_HIGH_ENTROPY_VA) ? L"ASLR (low entropy)" : L"ASLR");
+    }
+    if (flags & IMAGE_DLLCHARACTERISTICS_GUARD_CF) {
+        add(L"CFG");
+    }
+    if (cet) {
+        add(L"CET");
+    }
+    return text.empty() ? L"None" : text;
+}
+
+void TestProtections(Fixture& f) {
+    // The extension is built with all of them (CMakeLists.txt).
+    auto self = Parse(f.folder.Get(), f.dllPath);
+    CHECK(self && Details(f.folder.Get(), self.get(), L"Protections") == L"ASLR, CFG, CET");
+
+    // The column reads each module's file; its headers are the same in memory.
+    size_t checked = 0;
+    for (const auto& item : Enumerate(f.folder.Get())) {
+        if (IsUnloaded(f.folder.Get(), item.get())) {
+            continue;
+        }
+        HMODULE module = GetModuleHandleW(PathOf(f.folder.Get(), item.get()).c_str());
+        CHECK(module && Details(f.folder.Get(), item.get(), L"Protections") == ProtectionsOf(module));
+        ++checked;
+    }
+    CHECK(checked > 10);
+}
+
+bool SetString(HKEY root, const std::wstring& key, const wchar_t* name, const std::wstring& value) {
+    return RegSetKeyValueW(root, key.c_str(), name, REG_SZ, value.c_str(),
+        static_cast<DWORD>((value.size() + 1) * sizeof(wchar_t))) == ERROR_SUCCESS;
+}
+
+void TestRegisteredAs(Fixture& f) {
+    // The registry the DLL reads is scratch keys, filled with registrations of modules this program loaded.
+    constexpr wchar_t kScratchKey[] = L"Software\\ExplorerModulesTests.Registrations";
+    const std::wstring scratch = kScratchKey;
+    auto create = [&](const wchar_t* name) {
+        wil::unique_hkey key;
+        CHECK(RegCreateKeyExW(HKEY_CURRENT_USER, (scratch + name).c_str(), 0, nullptr, 0, KEY_ALL_ACCESS, nullptr,
+            key.put(), nullptr) == ERROR_SUCCESS);
+        return key;
+    };
+    wil::unique_hkey classes = create(L"\\Classes");
+    wil::unique_hkey machine = create(L"\\Machine");
+    wil::unique_hkey user = create(L"\\User");
+    auto deleteScratch = wil::scope_exit([&] {
+        classes.reset();
+        machine.reset();
+        user.reset();
+        RegDeleteTreeW(HKEY_CURRENT_USER, kScratchKey);
+    });
+
+    // The extension implements five classes: one is a context menu handler, one an icon overlay named only in the
+    // list of approved extensions. kernel32 implements one that no extension point uses, and Windows loads shell32
+    // into every process that uses user32.
+    const std::wstring quotedDll = L"\"" + f.dllPath + L"\"";
+    constexpr wchar_t kMenu[] = L"{A1B2C3D4-0000-4000-8000-000000000001}";
+    constexpr wchar_t kOverlay[] = L"{A1B2C3D4-0000-4000-8000-000000000002}";
+    constexpr wchar_t kKernelClass[] = L"{A1B2C3D4-0000-4000-8000-000000000004}";
+    const std::pair<const wchar_t*, const wchar_t*> dllClasses[] = {
+        { kMenu, L"Test context menu" },
+        { kOverlay, nullptr },
+        { L"{A1B2C3D4-0000-4000-8000-000000000003}", L"Plain class" },
+        { L"{A1B2C3D4-0000-4000-8000-000000000005}", L"Zeta" },
+        { L"{A1B2C3D4-0000-4000-8000-000000000006}", L"Zulu" },
+    };
+    bool written = true;
+    for (const auto& [clsid, name] : dllClasses) {
+        const std::wstring key = std::wstring(L"CLSID\\") + clsid;
+        written &= SetString(classes.get(), key + L"\\InprocServer32", nullptr, quotedDll);
+        if (name) {
+            written &= SetString(classes.get(), key, nullptr, name);
+        }
+    }
+    written &= SetString(classes.get(), std::wstring(L"CLSID\\") + kKernelClass + L"\\InprocServer32", nullptr,
+        L"kernel32.dll");
+    written &= SetString(classes.get(), L"*\\shellex\\ContextMenuHandlers\\Test", nullptr, kMenu);
+    written &= SetString(machine.get(), L"Software\\Microsoft\\Windows\\CurrentVersion\\Shell Extensions\\Approved",
+        kOverlay, L"Approved overlay");
+    written &= SetString(user.get(),
+        L"Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\ShellIconOverlayIdentifiers\\ Test", nullptr,
+        kOverlay);
+    const std::wstring windows = L"Software\\Microsoft\\Windows NT\\CurrentVersion\\Windows";
+    const DWORD loadAppInit = 1;
+    written &= RegSetKeyValueW(machine.get(), windows.c_str(), L"LoadAppInit_DLLs", REG_DWORD, &loadAppInit,
+        sizeof(loadAppInit)) == ERROR_SUCCESS;
+    written &= SetString(machine.get(), windows, L"AppInit_DLLs", L"shell32.dll,C:\\NoSuchDirectory\\x.dll");
+    CHECK(written);
+
+    auto dll = Parse(f.folder.Get(), f.dllPath);
+    auto kernel32 = Parse(f.folder.Get(), ModulePath(GetModuleHandleW(L"kernel32.dll")));
+    auto shell32 = Parse(f.folder.Get(), ModulePath(GetModuleHandleW(L"shell32.dll")));
+    auto ntdll = Parse(f.folder.Get(), ModulePath(GetModuleHandleW(L"ntdll.dll")));
+    CHECK(dll && kernel32 && shell32 && ntdll);
+    if (!dll || !kernel32 || !shell32 || !ntdll) {
+        return;
+    }
+    auto text = [&](const UniqueIdList& item, const wchar_t* title) {
+        return Details(f.folder.Get(), item.get(), title);
+    };
+    {
+        // Nothing else in this program reads the registry meanwhile.
+        CHECK(RegOverridePredefKey(HKEY_CLASSES_ROOT, classes.get()) == ERROR_SUCCESS);
+        CHECK(RegOverridePredefKey(HKEY_LOCAL_MACHINE, machine.get()) == ERROR_SUCCESS);
+        CHECK(RegOverridePredefKey(HKEY_CURRENT_USER, user.get()) == ERROR_SUCCESS);
+        auto restore = wil::scope_exit([] {
+            RegOverridePredefKey(HKEY_CLASSES_ROOT, nullptr);
+            RegOverridePredefKey(HKEY_LOCAL_MACHINE, nullptr);
+            RegOverridePredefKey(HKEY_CURRENT_USER, nullptr);
+        });
+        // Listing the folder reads the registry again.
+        Enumerate(f.folder.Get());
+        CHECK(text(dll, L"Registered as") == L"Icon overlay, Context menu");
+        CHECK(text(dll, L"COM classes") == L"Approved overlay; Plain class; Test context menu; and 2 more");
+        CHECK(text(kernel32, L"Registered as") == L"COM server");
+        CHECK(text(kernel32, L"COM classes") == kKernelClass);
+        CHECK(text(shell32, L"Registered as") == L"AppInit DLL");
+        CHECK(text(shell32, L"COM classes").empty());
+        CHECK(text(ntdll, L"Registered as").empty() && text(ntdll, L"COM classes").empty());
+    }
+    Enumerate(f.folder.Get());
+    CHECK(text(dll, L"COM classes").find(L"Test context menu") == std::wstring::npos);
+}
+
+// The pixels of a 32-bit bitmap, top row first, as 0xAARRGGBB.
+std::vector<DWORD> PixelsOf(HBITMAP bitmap, SIZE* size) {
+    BITMAP info = {};
+    if (!bitmap || !GetObjectW(bitmap, sizeof(info), &info)) {
+        return {};
+    }
+    *size = { info.bmWidth, std::abs(info.bmHeight) };
+    BITMAPINFO header = {};
+    header.bmiHeader.biSize = sizeof(header.bmiHeader);
+    header.bmiHeader.biWidth = size->cx;
+    header.bmiHeader.biHeight = -size->cy;
+    header.bmiHeader.biPlanes = 1;
+    header.bmiHeader.biBitCount = 32;
+    header.bmiHeader.biCompression = BI_RGB;
+    std::vector<DWORD> pixels(static_cast<size_t>(size->cx) * size->cy);
+    const wil::unique_hdc dc(CreateCompatibleDC(nullptr));
+    if (GetDIBits(dc.get(), bitmap, 0, size->cy, pixels.data(), &header, DIB_RGB_COLORS) != size->cy) {
+        return {};
+    }
+    return pixels;
+}
+
+void TestThumbnails(Fixture& f) {
+    // The colors of ModuleThumbnail.cpp, opaque.
+    constexpr DWORD kCode = 0xFF0067C0;
+    constexpr DWORD kWritableData = 0xFFF7A600;
+    constexpr DWORD kReadOnlyData = 0xFF498205;
+    constexpr DWORD kHeaders = 0xFF8A8886;
+    constexpr DWORD kChanged = 0xFFE81123;
+
+    auto module = Parse(f.folder.Get(), f.dllPath);
+    CHECK(module);
+    if (!module) {
+        return;
+    }
+    PCUITEMID_CHILD item = module.get();
+    auto thumbnail = [&](PCUITEMID_CHILD of, UINT size, SIZE* bitmapSize) {
+        ComPtr<IThumbnailProvider> provider;
+        wil::unique_hbitmap bitmap;
+        WTS_ALPHATYPE alpha = WTSAT_UNKNOWN;
+        if (FAILED(f.folder->GetUIObjectOf(nullptr, 1, &of, IID_IThumbnailProvider, nullptr, &provider)) ||
+            FAILED(provider->GetThumbnail(size, &bitmap, &alpha)) || alpha != WTSAT_ARGB) {
+            return std::vector<DWORD>();
+        }
+        return PixelsOf(bitmap.get(), bitmapSize);
+    };
+
+    // A square with the map on a card, and nothing around it. It shows every kind of section, and no changes.
+    SIZE size = {};
+    auto pixels = thumbnail(item, 128, &size);
+    CHECK(!pixels.empty() && size.cx == 128 && size.cy == 128);
+    CHECK(!pixels.empty() && pixels.front() == 0 && pixels.back() == 0);
+    for (DWORD color : { kCode, kWritableData, kReadOnlyData, kHeaders }) {
+        CHECK(std::ranges::contains(pixels, color));
+    }
+    CHECK(!std::ranges::contains(pixels, kChanged));
+    {
+        // Changed code is marked.
+        CodePatch hook(GetProcAddress(GetModuleHandleW(f.dllPath.c_str()), "DllUnregisterServer"),
+            &IgnoreChangeNotify);
+        CHECK(std::ranges::contains(thumbnail(item, 128, &size), kChanged));
+    }
+    CHECK(!std::ranges::contains(thumbnail(item, 128, &size), kChanged));
+    // Older callers ask in two steps. The size comes with the first; the second can run in the background.
+    ComPtr<IExtractImage> extract;
+    CHECK(SUCCEEDED(f.folder->GetUIObjectOf(nullptr, 1, &item, IID_IExtractImage, nullptr, &extract)));
+    if (extract) {
+        wchar_t location[MAX_PATH] = {};
+        DWORD priority = 0;
+        const SIZE wanted = { 96, 96 };
+        DWORD flags = IEIFLAG_ASYNC;
+        CHECK(extract->GetLocation(location, ARRAYSIZE(location), &priority, &wanted, 32, &flags) == E_PENDING);
+        flags = 0;
+        CHECK(extract->GetLocation(location, ARRAYSIZE(location), &priority, &wanted, 32, &flags) == S_OK);
+        wil::unique_hbitmap image;
+        CHECK(SUCCEEDED(extract->Extract(&image)) && !PixelsOf(image.get(), &size).empty() && size.cx == 96);
+    }
+
+    // The shell's image factory, which views use, gets it from the folder.
+    ComPtr<IShellItemImageFactory> factory;
+    wil::unique_hbitmap shellImage;
+    CHECK(SUCCEEDED(SHCreateItemWithParent(f.folderPidl.get(), f.folder.Get(), item, IID_PPV_ARGS(&factory))));
+    CHECK(factory && SUCCEEDED(factory->GetImage({ 64, 64 }, SIIGBF_THUMBNAILONLY, &shellImage)));
+
+    // A module whose file is gone has none.
+    const wchar_t path[] = L"C:\\NoSuchDirectory\\x.dll";
+    auto gone = MakeRawItem(Pidl::kSignature, Pidl::kVersion, path, sizeof(path));
+    SetField(gone, offsetof(Pidl::PidlData, unloadTime), DataOf(AsItem(gone)).loadTime + 1);
+    CHECK(thumbnail(AsItem(gone), 128, &size).empty());
+}
+
 struct Test {
     const char* name;
     void (*run)(Fixture&);
@@ -1972,7 +2578,10 @@ constexpr Test kTests[] = {
     { "MalformedItemsAreRejected", TestMalformedItemsAreRejected },
     { "DisplayNamesAndParsing", TestDisplayNamesAndParsing },
     { "Columns", TestColumns },
+    { "Protections", TestProtections },
+    { "RegisteredAs", TestRegisteredAs },
     { "Icons", TestIcons },
+    { "Thumbnails", TestThumbnails },
     { "LoadedBy", TestLoadedBy },
     { "Sorting", TestSorting },
     { "SlowColumnsAreThreadSafe", TestSlowColumnsAreThreadSafe },
@@ -1981,11 +2590,15 @@ constexpr Test kTests[] = {
     { "ContextMenu", TestContextMenu },
     { "ModuleFolders", TestModuleFolders },
     { "Exports", TestExports },
+    { "ForwardedExports", TestForwardedExports },
     { "RedirectedExports", TestRedirectedExports },
+    { "PatchedCode", TestPatchedCode },
+    { "HooksSorting", TestHooksSorting },
     { "Imports", TestImports },
     { "RedirectedImports", TestRedirectedImports },
     { "DelayLoadedImports", TestDelayLoadedImports },
     { "Sections", TestSections },
+    { "InfoTips", TestInfoTips },
     { "NestedItems", TestNestedItems },
     { "MalformedEntriesAreRejected", TestMalformedEntriesAreRejected },
     { "ReferenceCounts", TestReferenceCounts },
@@ -1994,21 +2607,24 @@ constexpr Test kTests[] = {
     { "DropLoadsModules", TestDropLoadsModules },
     { "DropAcceptsOnlyFiles", TestDropAcceptsOnlyFiles },
     { "ViewNotifications", TestViewNotifications },
+    { "DetailsView", TestDetailsView },
     { "Registration", TestRegistration },
 };
 } // namespace
 
 int wmain(int argc, wchar_t** argv) {
-    if (argc != 2) {
-        std::printf("Usage: ExplorerModulesTests <path to ExplorerModulesNamespace.dll>\n");
+    if (argc != 2 && argc != 3) {
+        std::printf("Usage: ExplorerModulesTests <path to ExplorerModulesNamespace.dll> [test name]\n");
         return 2;
     }
+    const std::string only = argc == 3 ? Narrow(argv[2]) : std::string();
     if (FAILED(OleInitialize(nullptr))) {
         std::printf("OleInitialize failed\n");
         return 2;
     }
 
     int failedTests = 0;
+    int ranTests = 0;
     {
         Fixture f;
         wchar_t dllPath[MAX_PATH] = {};
@@ -2039,16 +2655,21 @@ int wmain(int argc, wchar_t** argv) {
         }
 
         for (const auto& test : kTests) {
+            if (!only.empty() && only != test.name) {
+                continue;
+            }
+            ++ranTests;
             const int failuresBefore = g_failures;
+            const ULONGLONG start = GetTickCount64();
             test.run(f);
             const bool passed = g_failures == failuresBefore;
             failedTests += passed ? 0 : 1;
-            std::printf("[%s] %s\n", passed ? "PASS" : "FAIL", test.name);
+            std::printf("[%s] %s (%llu ms)\n", passed ? "PASS" : "FAIL", test.name, GetTickCount64() - start);
         }
         RemoveDirectoryW(f.folderPath.c_str());
     }
     OleUninitialize();
 
-    std::printf("%d of %zu tests failed\n", failedTests, ARRAYSIZE(kTests));
+    std::printf("%d of %d tests failed\n", failedTests, ranTests);
     return failedTests == 0 ? 0 : 1;
 }

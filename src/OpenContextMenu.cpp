@@ -1,5 +1,4 @@
 #include "OpenContextMenu.h"
-#include "FolderHelpers.h"
 
 #include <shellapi.h>
 #include <strsafe.h>
@@ -25,8 +24,8 @@ bool IsOpenCommand(const CMINVOKECOMMANDINFO* info) {
 }
 } // namespace
 
-OpenContextMenu::OpenContextMenu(std::vector<Pidl::UniqueAbsolute> folders, const wchar_t* help)
-    : folders_(std::move(folders)), help_(help) {
+OpenContextMenu::OpenContextMenu(bool enabled, Open open, const wchar_t* help)
+    : enabled_(enabled), open_(std::move(open)), help_(help) {
 }
 
 IFACEMETHODIMP OpenContextMenu::QueryContextMenu(HMENU menu, UINT index, UINT idCmdFirst, UINT idCmdLast,
@@ -37,7 +36,7 @@ IFACEMETHODIMP OpenContextMenu::QueryContextMenu(HMENU menu, UINT index, UINT id
     if (idCmdFirst + kCmdOpen > idCmdLast) {
         return E_FAIL; // Not enough IDs
     }
-    const UINT state = folders_.empty() ? MF_GRAYED : MF_ENABLED;
+    const UINT state = enabled_ ? MF_ENABLED : MF_GRAYED;
     if (!InsertMenuW(menu, index, MF_BYPOSITION | MF_STRING | state, idCmdFirst + kCmdOpen, L"&Open")) {
         return HRESULT_FROM_WIN32(GetLastError());
     }
@@ -48,12 +47,15 @@ IFACEMETHODIMP OpenContextMenu::QueryContextMenu(HMENU menu, UINT index, UINT id
     return MAKE_HRESULT(SEVERITY_SUCCESS, 0, kCmdOpen + 1);
 }
 
-IFACEMETHODIMP OpenContextMenu::InvokeCommand(LPCMINVOKECOMMANDINFO info) {
+IFACEMETHODIMP OpenContextMenu::InvokeCommand(LPCMINVOKECOMMANDINFO info) try {
     if (!info) {
         return E_POINTER;
     }
-    return IsOpenCommand(info) ? FolderHelpers::OpenFolders(site_.Get(), folders_) : E_FAIL;
-}
+    if (!IsOpenCommand(info) || !enabled_) {
+        return E_FAIL;
+    }
+    return open_(site_.Get());
+} CATCH_RETURN();
 
 IFACEMETHODIMP OpenContextMenu::GetCommandString(UINT_PTR idCmd, UINT type, UINT*, LPSTR name, UINT cchMax) {
     if (type == GCS_VALIDATEA || type == GCS_VALIDATEW) {

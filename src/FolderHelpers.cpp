@@ -1,13 +1,97 @@
 #include "FolderHelpers.h"
+#include "Log.h"
 #include "Pidl.h"
 
 #include <shlwapi.h>
 #include <strsafe.h>
 #include <wil/result_macros.h>
-#include <wrl/client.h>
+#include <wrl.h>
+#include <algorithm>
 #include <cstring>
+#include <utility>
+
+using Microsoft::WRL::ComPtr;
 
 namespace FolderHelpers {
+namespace {
+class InfoTip final
+    : public Microsoft::WRL::RuntimeClass<Microsoft::WRL::RuntimeClassFlags<Microsoft::WRL::ClassicCom>, IQueryInfo> {
+public:
+    explicit InfoTip(std::wstring text) : text_(std::move(text)) {}
+
+    IFACEMETHODIMP GetInfoTip(DWORD, PWSTR* tip) override {
+        if (!tip) {
+            return E_POINTER;
+        }
+        return SHStrDupW(text_.c_str(), tip);
+    }
+
+    IFACEMETHODIMP GetInfoFlags(DWORD* flags) override {
+        if (!flags) {
+            return E_POINTER;
+        }
+        *flags = 0;
+        return S_OK;
+    }
+
+private:
+    std::wstring text_;
+};
+
+constexpr UINT kSelectInterval = 100;
+constexpr ULONGLONG kSelectTimeout = 5000;
+
+// An item that OpenFolderAndSelect selects once the browser shows the folder's view.
+struct PendingSelection {
+    UINT_PTR timer;
+    ULONGLONG deadline;
+    ComPtr<IShellBrowser> browser;
+    // The view the browser showed before; null if it showed none.
+    ComPtr<IShellView> previousView;
+    Pidl::UniqueChild item;
+};
+
+// Timers run on the thread that set them, so each thread has its own.
+thread_local std::vector<PendingSelection> t_pendingSelections;
+
+// Whether the selection is done: made, or given up on.
+bool TrySelect(const PendingSelection& pending) {
+    if (GetTickCount64() > pending.deadline) {
+        Log::Write(Log::Level::Warn, L"Gave up selecting an item in the folder opened");
+        return true;
+    }
+    ComPtr<IShellView> view;
+    if (FAILED(pending.browser->QueryActiveShellView(&view)) || !view || view == pending.previousView) {
+        return false;
+    }
+    // The view lists the folder's items in the background, in batches; until it has the item, selecting it fails.
+    ComPtr<IFolderView> folderView;
+    int count = 0;
+    if (SUCCEEDED(view.As(&folderView)) && (FAILED(folderView->ItemCount(SVGIO_ALLVIEW, &count)) || count == 0)) {
+        return false;
+    }
+    return SUCCEEDED(view->SelectItem(pending.item.get(),
+        SVSI_SELECT | SVSI_DESELECTOTHERS | SVSI_ENSUREVISIBLE | SVSI_FOCUSED));
+}
+
+void CALLBACK OnSelectionTimer(HWND, UINT, UINT_PTR timer, DWORD) try {
+    // Taken out of the list while it runs: calling the view could run this thread's messages, and this again.
+    auto& pending = t_pendingSelections;
+    const auto found = std::ranges::find(pending, timer, &PendingSelection::timer);
+    if (found == pending.end()) {
+        KillTimer(nullptr, timer);
+        return;
+    }
+    PendingSelection selection = std::move(*found);
+    pending.erase(found);
+    if (TrySelect(selection)) {
+        KillTimer(nullptr, timer);
+    } else {
+        pending.push_back(std::move(selection));
+    }
+} CATCH_LOG();
+} // namespace
+
 HRESULT MakeStrRet(const wchar_t* value, STRRET* result) {
     if (!result) {
         return E_POINTER;
@@ -17,6 +101,12 @@ HRESULT MakeStrRet(const wchar_t* value, STRRET* result) {
     result->uType = STRRET_WSTR;
     result->pOleStr = dup;
     return S_OK;
+}
+
+HRESULT MakeInfoTip(std::wstring text, REFIID riid, void** ppv) {
+    auto tip = Microsoft::WRL::Make<InfoTip>(std::move(text));
+    RETURN_IF_NULL_ALLOC(tip);
+    return tip.CopyTo(riid, ppv);
 }
 
 HRESULT CompareResult(int result) {
@@ -83,6 +173,23 @@ HRESULT OpenFolders(IUnknown* site, const std::vector<Pidl::UniqueAbsolute>& fol
     }
     return S_OK;
 }
+
+HRESULT OpenFolderAndSelect(IUnknown* site, PCIDLIST_ABSOLUTE folder, PCUITEMID_CHILD item) try {
+    ComPtr<IShellBrowser> browser;
+    if (!site || FAILED(IUnknown_QueryService(site, SID_SShellBrowser, IID_PPV_ARGS(&browser)))) {
+        return SHOpenFolderAndSelectItems(folder, 1, &item, 0);
+    }
+    Pidl::UniqueChild copy(ILCloneChild(item));
+    RETURN_IF_NULL_ALLOC(copy);
+    ComPtr<IShellView> current;
+    browser->QueryActiveShellView(&current);
+    RETURN_IF_FAILED(browser->BrowseObject(folder, SBSP_ABSOLUTE | SBSP_DEFBROWSER));
+    const UINT_PTR timer = SetTimer(nullptr, 0, kSelectInterval, OnSelectionTimer);
+    RETURN_LAST_ERROR_IF(timer == 0);
+    t_pendingSelections.push_back({ timer, GetTickCount64() + kSelectTimeout, std::move(browser), std::move(current),
+        std::move(copy) });
+    return S_OK;
+} CATCH_RETURN();
 
 std::wstring AddressText(UINT64 address) {
     wchar_t text[32] = {};

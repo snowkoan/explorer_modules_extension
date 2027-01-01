@@ -65,8 +65,8 @@ private:
     bool AreItems(UINT cidl, PCUITEMID_CHILD_ARRAY apidl) const;
     // This folder's items. nullopt if they can't be read from the module.
     std::optional<std::vector<ModuleContents::Entry>> ReadEntries() const;
-    // The absolute ID lists of the modules that these imports open, each once.
-    std::vector<Pidl::UniqueAbsolute> ImportedModules(UINT cidl, PCUITEMID_CHILD_ARRAY apidl) const;
+    // The absolute ID list of the Explorer Modules folder, which holds the module that this folder is in.
+    Pidl::UniqueAbsolute ModulesFolder() const;
 
     Pidl::UniqueAbsolute pidl_;
     std::wstring parsingName_;

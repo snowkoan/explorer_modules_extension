@@ -2,6 +2,7 @@
 
 #include "EnumIDList.h"
 #include "FolderHelpers.h"
+#include "FolderViewCallback.h"
 #include "Log.h"
 #include "ModuleHelpers.h"
 #include "OpenContextMenu.h"
@@ -15,6 +16,7 @@
 #include <memory>
 #include <span>
 #include <tuple>
+#include <utility>
 
 using Microsoft::WRL::ComPtr;
 using ModuleContents::Entry;
@@ -72,8 +74,145 @@ std::wstring StatusText(const Entry& entry) {
         return L"Module not loaded";
     case Status::Redirected:
         return L"Redirected";
+    case Status::Patched:
+        return L"Patched";
     default:
         return {};
+    }
+}
+
+// Sorting by Status puts problems first, the worst first.
+int CompareStatuses(const Entry& entry1, const Entry& entry2) {
+    auto rank = [](Status status) {
+        switch (status) {
+        case Status::Patched:
+            return 0;
+        case Status::Redirected:
+            return 1;
+        case Status::ModuleNotLoaded:
+            return 2;
+        case Status::NotResolvedYet:
+            return 3;
+        default:
+            return 4;
+        }
+    };
+    return CompareValues(rank(entry1.status), rank(entry2.status));
+}
+
+std::wstring CountText(DWORD count, const wchar_t* singular, const wchar_t* plural) {
+    return std::to_wstring(count) + L" " + (count == 1 ? singular : plural);
+}
+
+// Where calls to an import or hooked export go: "0x00007FF8A1B20000 in hook.dll".
+std::wstring WhereText(const Entry& entry) {
+    if (entry.target.empty()) {
+        return AddressText(entry.address) + L", which is in no module";
+    }
+    return AddressText(entry.address) + L" in " + PathFindFileNameW(entry.target.c_str());
+}
+
+// What the usual sections hold, by the names that Microsoft's linker gives them.
+constexpr std::pair<const wchar_t*, const wchar_t*> kSectionPurposes[] = {
+    { L".text", L"Code." },
+    { L".rdata", L"Read-only data: constants, and the import and export tables." },
+    { L".data", L"Global variables." },
+    { L".pdata", L"How to unwind each function's stack, for exceptions." },
+    { L".rsrc", L"Resources: icons, strings, dialogs, and version information." },
+    { L".reloc", L"Relocations: the addresses to adjust when the module isn't loaded where its file prefers." },
+    { L".tls", L"Thread-local variables." },
+    { L".idata", L"Import tables." },
+    { L".edata", L"Export tables." },
+    { L".didat", L"Where the functions that this module delay-loads go, once resolved." },
+    { L".CRT", L"Initializers that the C runtime runs when the module loads." },
+};
+
+std::wstring ListInfoTip(List list) {
+    switch (list) {
+    case List::Exports:
+        return L"What this module offers other modules: functions, and sometimes data, by name or ordinal.";
+    case List::Imports:
+        return L"What this module uses from other modules, and where calls to each go.";
+    default:
+        return L"The parts this module is made of in memory: its code, data, and resources.";
+    }
+}
+
+std::wstring ExportInfoTip(const Entry& entry) {
+    if (!entry.forwardedTo.empty()) {
+        return L"Forwarded to " + entry.forwardedTo + L": this module has no code for it. The loader hands out "
+            L"that export, of another module, instead.";
+    }
+    switch (entry.status) {
+    case Status::Redirected:
+        return L"Redirected: its export table entry points to " + WhereText(entry) + L", outside this module. "
+            L"GetProcAddress, and modules that load from now on, get that address.";
+    case Status::Patched:
+        if (entry.address == 0) {
+            return L"Patched: its first bytes differ from the module's file. Inline hooks, breakpoints set by a "
+                L"debugger, and hotpatches do this.";
+        }
+        return L"Patched: its code starts with a jump to " + WhereText(entry) + L", so calls to it go there "
+            L"first. Inline hooks do this.";
+    case Status::Ok:
+        return L"Not hooked: its export table entry and its first bytes are as in the module's file.";
+    default:
+        return L"Not checked for hooks: read from the module's file, which says nothing about where calls go.";
+    }
+}
+
+std::wstring ImportInfoTip(const Entry& entry) {
+    const std::wstring function = entry.module + L"!" + NameOf(entry);
+    switch (entry.status) {
+    case Status::Ok:
+        return L"Not hooked: calls go to " + function + L", at " + WhereText(entry) + L".";
+    case Status::Redirected:
+        return L"Redirected: its import address table entry was changed, so calls go to " + WhereText(entry) +
+            L" instead of to " + function + L".";
+    case Status::NotResolvedYet:
+        return L"Not resolved yet: delay-loaded, and not called yet. The first call goes to code in this module "
+            L"that looks up " + function + L".";
+    case Status::ModuleNotLoaded:
+        return L"Module not loaded: " + entry.module + L" isn't loaded, so there is nothing to check where calls "
+            L"go against.";
+    default:
+        return L"Imported from " + entry.module + L". Not checked for hooks: read from the module's file, which "
+            L"says nothing about where calls go.";
+    }
+}
+
+// Empty if there is nothing to say about the section.
+std::wstring SectionInfoTip(const Entry& entry, bool loaded) {
+    std::wstring tip;
+    const auto purpose = std::ranges::find_if(kSectionPurposes, [&](const auto& known) {
+        return entry.name == known.first;
+    });
+    if (purpose != std::end(kSectionPurposes)) {
+        tip = purpose->second;
+    }
+    if (loaded && (entry.characteristics & IMAGE_SCN_MEM_EXECUTE)) {
+        tip += tip.empty() ? L"" : L"\n";
+        tip += entry.changes == 0
+            ? std::wstring(L"Its code is as in the module's file.")
+            : CountText(entry.changes, L"place", L"places") + L" in its code, " +
+                CountText(entry.changedBytes, L"byte", L"bytes") + L" in all, differ from the module's file. "
+                L"Inline hooks, breakpoints set by a debugger, and hotpatches change code.";
+    }
+    return tip;
+}
+
+// What the pointer resting on an item shows: what its columns mean for it. loaded says whether the module is
+// loaded. Empty if there is nothing to say.
+std::wstring InfoTipOf(const Entry& entry, bool loaded) {
+    switch (entry.kind) {
+    case Kind::List:
+        return ListInfoTip(entry.list);
+    case Kind::Export:
+        return ExportInfoTip(entry);
+    case Kind::Import:
+        return ImportInfoTip(entry);
+    default:
+        return SectionInfoTip(entry, loaded);
     }
 }
 
@@ -114,25 +253,158 @@ int CompareIdentities(const Entry& entry1, const Entry& entry2) {
 int CompareAllFields(const Entry& entry1, const Entry& entry2) {
     auto fields = [](const Entry& entry) {
         return std::tie(entry.kind, entry.list, entry.ordinal, entry.rva, entry.size, entry.characteristics,
-            entry.address, entry.status, entry.delayLoaded, entry.name, entry.forwardedTo, entry.module, entry.target);
+            entry.address, entry.status, entry.delayLoaded, entry.changes, entry.changedBytes, entry.name,
+            entry.forwardedTo, entry.module, entry.target);
     };
     const auto order = fields(entry1) <=> fields(entry2);
     return order < 0 ? -1 : order > 0 ? 1 : 0;
 }
 
-HRESULT MakeOpenMenu(std::vector<Pidl::UniqueAbsolute> folders, const wchar_t* help, REFIID riid, void** ppv) {
-    auto menu = Microsoft::WRL::Make<OpenContextMenu>(std::move(folders), help);
+HRESULT MakeOpenMenu(bool enabled, OpenContextMenu::Open open, const wchar_t* help, REFIID riid, void** ppv) {
+    auto menu = Microsoft::WRL::Make<OpenContextMenu>(enabled, std::move(open), help);
     RETURN_IF_NULL_ALLOC(menu);
     return menu.CopyTo(riid, ppv);
 }
 
-// The loaded module that an import opens: the one calls to it go to, or, if it isn't resolved, the one it imports
-// from. nullopt if there is none.
-std::optional<ModuleHelpers::ModuleInfo> ModuleOpenedBy(const Entry& import) {
-    if (import.status == Status::Ok || import.status == Status::Redirected) {
-        return import.target.empty() ? std::nullopt : ModuleHelpers::FindLoadedModule(import.target);
+// Where opening an import or export goes: the module that calls to it end up in, and the export there, if they go
+// to one.
+struct Destination {
+    ModuleHelpers::ModuleInfo module;
+    std::optional<Entry> exported;
+};
+
+// Whether an export is the one that name names: "Function", or "#12" for ordinal 12.
+bool IsNamed(const Entry& exported, const std::wstring& name) {
+    if (name.starts_with(L'#')) {
+        return exported.ordinal == wcstoul(name.c_str() + 1, nullptr, 10);
     }
-    return ModuleHelpers::FindLoadedModuleNamed(import.module);
+    return exported.name == name;
+}
+
+// The loaded module that a forwarder names, and the name of the export in it: "NTDLL.RtlAllocateHeap" names
+// RtlAllocateHeap in ntdll.dll. GetModuleHandleW, which FindLoadedModuleNamed uses, adds the ".dll".
+std::optional<std::pair<ModuleHelpers::ModuleInfo, std::wstring>> ForwardedTo(const std::wstring& forwarder) {
+    const size_t dot = forwarder.rfind(L'.');
+    auto module = dot != std::wstring::npos ? ModuleHelpers::FindLoadedModuleNamed(forwarder.substr(0, dot))
+                                            : std::nullopt;
+    if (!module) {
+        return std::nullopt;
+    }
+    return std::pair(std::move(*module), forwarder.substr(dot + 1));
+}
+
+// The export that name names in module. Like the loader, it follows forwarders to the modules they name, but it
+// stops at one whose module isn't loaded: GetProcAddress would load it.
+Destination FindExport(ModuleHelpers::ModuleInfo module, std::wstring name) {
+    constexpr int kMaxForwards = 8;
+    for (int forwards = 0;; ++forwards) {
+        std::optional<Entry> exported;
+        if (const auto exports = ModuleContents::ReadList(module.path, module.baseAddress, true, List::Exports)) {
+            const auto found = std::ranges::find_if(*exports, [&](const Entry& entry) { return IsNamed(entry, name); });
+            if (found != exports->end()) {
+                exported = *found;
+            }
+        }
+        auto next = exported && forwards < kMaxForwards ? ForwardedTo(exported->forwardedTo) : std::nullopt;
+        if (!next) {
+            return { std::move(module), std::move(exported) };
+        }
+        module = std::move(next->first);
+        name = std::move(next->second);
+    }
+}
+
+// The export at address, in the module that address is in, if any. A function can have several names: the export
+// named name if there is one, else the first.
+std::optional<Destination> FindExportAt(UINT64 address, const std::wstring& name) {
+    auto module = ModuleHelpers::FindLoadedModuleAt(address);
+    if (!module) {
+        return std::nullopt;
+    }
+    Destination destination = { std::move(*module), std::nullopt };
+    const auto base = reinterpret_cast<UINT64>(destination.module.baseAddress);
+    if (const auto exports = ModuleContents::ReadList(destination.module.path, destination.module.baseAddress, true,
+            List::Exports)) {
+        for (const Entry& exported : *exports) {
+            if (exported.forwardedTo.empty() && base + exported.rva == address &&
+                (!destination.exported || (exported.name == name && destination.exported->name != name))) {
+                destination.exported = exported;
+            }
+        }
+    }
+    return destination;
+}
+
+// Calls to an import go where its import address table entry points, once the import is resolved; until then, to
+// what it names.
+bool GoesToAddress(const Entry& import) {
+    return import.status == Status::Ok || import.status == Status::Redirected;
+}
+
+// Imports lead to what they import. Exports lead elsewhere only if they are forwarded, or redirected or patched to
+// go somewhere else. Reads the modules on the way.
+std::optional<Destination> DestinationOf(const Entry& entry) {
+    if (entry.kind == Kind::Import) {
+        if (GoesToAddress(entry)) {
+            return FindExportAt(entry.address, entry.name);
+        }
+        auto module = ModuleHelpers::FindLoadedModuleNamed(entry.module);
+        return module ? std::optional(FindExport(std::move(*module), NameOf(entry))) : std::nullopt;
+    }
+    if (!entry.forwardedTo.empty()) {
+        auto next = ForwardedTo(entry.forwardedTo);
+        return next ? std::optional(FindExport(std::move(next->first), std::move(next->second))) : std::nullopt;
+    }
+    return entry.address != 0 ? FindExportAt(entry.address, {}) : std::nullopt;
+}
+
+// Whether DestinationOf finds somewhere to go. Quick: it reads no modules.
+bool CanOpen(const Entry& entry) {
+    if (entry.kind == Kind::Import) {
+        return GoesToAddress(entry) ? !entry.target.empty()
+                                    : ModuleHelpers::FindLoadedModuleNamed(entry.module).has_value();
+    }
+    if (!entry.forwardedTo.empty()) {
+        return ForwardedTo(entry.forwardedTo).has_value();
+    }
+    return !entry.target.empty();
+}
+
+bool SameIds(PCIDLIST_ABSOLUTE a, PCIDLIST_ABSOLUTE b) {
+    return ILGetSize(a) == ILGetSize(b) && memcmp(a, b, ILGetSize(a)) == 0;
+}
+
+// Opens where entries lead, each place once: the Exports list of a module, or, if they don't lead to an export, the
+// module. A single entry's export is selected in the list. modulesFolder holds the modules.
+HRESULT OpenDestinations(IUnknown* site, PCIDLIST_ABSOLUTE modulesFolder, const std::vector<Entry>& entries) {
+    std::vector<Pidl::UniqueAbsolute> folders;
+    Pidl::UniqueChild selected;
+    for (const Entry& entry : entries) {
+        const auto destination = DestinationOf(entry);
+        if (!destination) {
+            continue;
+        }
+        const auto& module = destination->module;
+        auto moduleItem = Pidl::Create(module.path, module.baseAddress, module.size, module.loadTime);
+        THROW_IF_NULL_ALLOC(moduleItem);
+        Pidl::UniqueAbsolute folder(ILCombine(modulesFolder, moduleItem.get()));
+        THROW_IF_NULL_ALLOC(folder);
+        if (destination->exported) {
+            auto list = Pidl::CreateEntry(ModuleContents::ListEntry(List::Exports));
+            THROW_IF_NULL_ALLOC(list);
+            folder.reset(ILCombine(folder.get(), list.get()));
+            THROW_IF_NULL_ALLOC(folder);
+            selected = Pidl::CreateEntry(*destination->exported);
+            THROW_IF_NULL_ALLOC(selected);
+        }
+        if (std::ranges::none_of(folders, [&](const auto& opened) { return SameIds(opened.get(), folder.get()); })) {
+            folders.push_back(std::move(folder));
+        }
+    }
+    if (entries.size() == 1 && folders.size() == 1 && selected) {
+        return OpenFolderAndSelect(site, folders.front().get(), selected.get());
+    }
+    return OpenFolders(site, folders);
 }
 
 struct ColumnDef {
@@ -167,11 +439,20 @@ constexpr ColumnDef kExportColumns[] = {
     { L"Address", kTextColumn, 18, nullptr, [](const Entry& entry, void* baseAddress) {
         return entry.forwardedTo.empty() ? AddressOf(entry, baseAddress) : std::wstring();
     }, CompareRvas },
+    // Another module's export that the loader hands out instead: this module has no code for it.
     { L"Forwarded to", kTextColumn, 32, nullptr, [](const Entry& entry, void*) {
         return entry.forwardedTo;
     }},
     { L"Status", kTextColumn, 16, nullptr, [](const Entry& entry, void*) {
         return StatusText(entry);
+    }, CompareStatuses },
+    // Only for redirected and patched exports: the module that calls go to instead, or the address, if they go to
+    // code that isn't in a module, such as a hook's trampoline.
+    { L"Hooked to", kTextColumn, 24, nullptr, [](const Entry& entry, void*) {
+        if (!entry.target.empty()) {
+            return std::wstring(PathFindFileNameW(entry.target.c_str()));
+        }
+        return entry.address ? AddressText(entry.address) : std::wstring();
     }},
     { L"RVA", kOptionalTextColumn, 10, nullptr, [](const Entry& entry, void*) {
         return entry.forwardedTo.empty() ? HexText(entry.rva) : std::wstring();
@@ -193,12 +474,17 @@ constexpr ColumnDef kImportColumns[] = {
     }, [](const Entry& entry1, const Entry& entry2) {
         return CompareValues(entry1.address, entry2.address);
     }},
+    // The module that the address is in. Like exports, redirected imports whose address is in no module show the
+    // address.
     { L"Goes to", kTextColumn, 24, nullptr, [](const Entry& entry, void*) {
+        if (entry.target.empty() && entry.status == Status::Redirected) {
+            return AddressText(entry.address);
+        }
         return std::wstring(PathFindFileNameW(entry.target.c_str()));
     }},
     { L"Status", kTextColumn, 16, nullptr, [](const Entry& entry, void*) {
         return StatusText(entry);
-    }},
+    }, CompareStatuses },
     // Where the module keeps the address of the function: its import address table entry.
     { L"Slot RVA", kOptionalTextColumn, 10, nullptr, [](const Entry& entry, void*) {
         return HexText(entry.rva);
@@ -217,6 +503,16 @@ constexpr ColumnDef kSectionColumns[] = {
     }},
     { L"Access", kTextColumn, 20, nullptr, [](const Entry& entry, void*) {
         return AccessText(entry.characteristics);
+    }},
+    // Code that differs from the file, in a loaded module: the places, and how many bytes in all.
+    { L"Changed", kTextColumn, 20, nullptr, [](const Entry& entry, void*) {
+        if (entry.changes == 0) {
+            return std::wstring();
+        }
+        return CountText(entry.changes, L"place", L"places") + L", " +
+            CountText(entry.changedBytes, L"byte", L"bytes");
+    }, [](const Entry& entry1, const Entry& entry2) {
+        return CompareValues(entry1.changedBytes, entry2.changedBytes);
     }},
     { L"RVA", kOptionalTextColumn, 10, nullptr, [](const Entry& entry, void*) {
         return HexText(entry.rva);
@@ -297,28 +593,15 @@ std::optional<std::vector<Entry>> ModuleContentsFolder::ReadEntries() const {
     return ModuleContents::ReadList(modulePath_, baseAddress_, loaded_, *list_);
 }
 
-std::vector<Pidl::UniqueAbsolute> ModuleContentsFolder::ImportedModules(UINT cidl,
-    PCUITEMID_CHILD_ARRAY apidl) const {
-    // This folder is a list in a module in the Explorer Modules folder, which holds the modules.
+Pidl::UniqueAbsolute ModuleContentsFolder::ModulesFolder() const {
     Pidl::UniqueAbsolute modulesFolder(ILCloneFull(pidl_.get()));
     THROW_IF_NULL_ALLOC(modulesFolder);
+    // A list is in a module, which is in the Explorer Modules folder.
     ILRemoveLastID(modulesFolder.get());
-    ILRemoveLastID(modulesFolder.get());
-
-    std::vector<void*> opened;
-    std::vector<Pidl::UniqueAbsolute> modules;
-    for (UINT i = 0; i < cidl; ++i) {
-        const auto module = ModuleOpenedBy(*EntryOf(apidl[i]));
-        if (!module || std::ranges::find(opened, module->baseAddress) != opened.end()) {
-            continue;
-        }
-        auto item = Pidl::Create(module->path, module->baseAddress, module->size, module->loadTime);
-        THROW_IF_NULL_ALLOC(item);
-        modules.emplace_back(ILCombine(modulesFolder.get(), item.get()));
-        THROW_IF_NULL_ALLOC(modules.back());
-        opened.push_back(module->baseAddress);
+    if (list_) {
+        ILRemoveLastID(modulesFolder.get());
     }
-    return modules;
+    return modulesFolder;
 }
 
 IFACEMETHODIMP ModuleContentsFolder::GetClassID(CLSID* classId) {
@@ -502,9 +785,13 @@ IFACEMETHODIMP ModuleContentsFolder::CreateViewObject(HWND, REFIID riid, void** 
     }
     *ppv = nullptr;
     if (IsEqualIID(riid, IID_IShellView)) {
+        // The callback only picks the view mode: Details.
+        ComPtr<IShellFolderViewCB> callback;
+        RETURN_IF_FAILED(Microsoft::WRL::MakeAndInitialize<FolderViewCallback>(callback.GetAddressOf(), nullptr));
         SFV_CREATE sfv = {};
         sfv.cbSize = sizeof(sfv);
         sfv.pshf = this;
+        sfv.psfvcb = callback.Get();
         return SHCreateShellFolderView(&sfv, reinterpret_cast<IShellView**>(ppv));
     }
     return E_NOINTERFACE;
@@ -541,8 +828,13 @@ IFACEMETHODIMP ModuleContentsFolder::GetUIObjectOf(HWND, UINT cidl, PCUITEMID_CH
     if (!AreItems(cidl, apidl)) {
         return E_INVALIDARG;
     }
-    // The lists have a folder's icon, and open. Imports open the module they go to, which is what double-clicking
-    // them does. Exports and sections have no icon of their own, and no commands.
+    if (cidl == 1 && IsEqualIID(riid, IID_IQueryInfo)) {
+        std::wstring tip = InfoTipOf(*EntryOf(apidl[0]), loaded_);
+        return tip.empty() ? E_NOINTERFACE : MakeInfoTip(std::move(tip), riid, ppv);
+    }
+    // The lists have a folder's icon, and open. Imports open the export they go to, which is what double-clicking
+    // them does, and so do exports that lead to another one. Other exports and sections have no icon of their own,
+    // and no commands.
     if (!list_) {
         if (cidl == 1 && IsEqualIID(riid, IID_IExtractIconW)) {
             return SHCreateFileExtractIconW(NameOf(*EntryOf(apidl[0])).c_str(), FILE_ATTRIBUTE_DIRECTORY, riid, ppv);
@@ -553,10 +845,24 @@ IFACEMETHODIMP ModuleContentsFolder::GetUIObjectOf(HWND, UINT cidl, PCUITEMID_CH
                 lists.emplace_back(ILCombine(pidl_.get(), apidl[i]));
                 RETURN_IF_NULL_ALLOC(lists.back());
             }
-            return MakeOpenMenu(std::move(lists), L"Opens the list.", riid, ppv);
+            auto open = [lists = std::move(lists)](IUnknown* site) { return OpenFolders(site, lists); };
+            return MakeOpenMenu(true, std::move(open), L"Opens the list.", riid, ppv);
         }
-    } else if (list_ == List::Imports && IsEqualIID(riid, IID_IContextMenu)) {
-        return MakeOpenMenu(ImportedModules(cidl, apidl), L"Opens the module that the import goes to.", riid, ppv);
+    } else if (list_ != List::Sections && IsEqualIID(riid, IID_IContextMenu)) {
+        std::vector<Entry> entries;
+        for (UINT i = 0; i < cidl; ++i) {
+            entries.push_back(*EntryOf(apidl[i]));
+        }
+        const bool enabled = std::ranges::any_of(entries, CanOpen);
+        if (list_ == List::Exports && !enabled) {
+            return E_NOINTERFACE;
+        }
+        auto open = [modulesFolder = ModulesFolder(), entries = std::move(entries)](IUnknown* site) {
+            return OpenDestinations(site, modulesFolder.get(), entries);
+        };
+        return MakeOpenMenu(enabled, std::move(open), list_ == List::Imports
+            ? L"Opens the function that the import goes to, in its module's exports."
+            : L"Opens the function that the export forwards to, or that calls to it go to instead.", riid, ppv);
     }
     return E_NOINTERFACE;
 } CATCH_RETURN();

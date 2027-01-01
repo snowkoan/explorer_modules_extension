@@ -1,4 +1,5 @@
 #pragma once
+#include "ModuleContents.h"
 #include "Signature.h"
 
 #include <optional>
@@ -29,6 +30,9 @@ std::optional<ModuleInfo> FindLoadedModule(const std::wstring& path);
 // module that implements it. nullopt if there is none.
 std::optional<ModuleInfo> FindLoadedModuleNamed(const std::wstring& name);
 
+// The loaded module that address is in, or nullopt if it is in none.
+std::optional<ModuleInfo> FindLoadedModuleAt(UINT64 address);
+
 // What the module's file says about it.
 struct ImageInfo {
     std::wstring companyName;
@@ -49,6 +53,16 @@ const ImageInfo* FindImageInfo(const std::wstring& path, void* baseAddress);
 
 // Checks the signature of the file, cached like GetImageInfo. Slower: it hashes the whole file.
 const Signature::Result& GetSignature(const std::wstring& path, void* baseAddress);
+
+// The exploit mitigations the file supports, cached like GetImageInfo. nullopt if it can't be read.
+const std::optional<ModuleContents::Protections>& GetProtections(const std::wstring& path, void* baseAddress);
+
+// What was changed in this load of a module to send calls elsewhere. Anything in the process can set hooks at any
+// time, so this is only cached until ForgetHooks. nullopt if the module isn't loaded anymore, or can't be read.
+std::optional<ModuleContents::Hooks> GetHooks(const ModuleInfo& module);
+
+// Makes GetHooks check modules again.
+void ForgetHooks();
 
 // A data object with the files, the same one Explorer makes for them: for dragging, copying, and properties.
 HRESULT CreateFileDataObject(const std::vector<std::wstring>& paths, REFIID riid, void** ppv);

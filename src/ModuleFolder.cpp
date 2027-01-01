@@ -11,7 +11,9 @@
 #include "ModuleHelpers.h"
 #include "ModuleHistory.h"
 #include "ModuleIcon.h"
+#include "ModuleThumbnail.h"
 #include "Pidl.h"
+#include "Registrations.h"
 
 #include <propkey.h>
 #include <propvarutil.h>
@@ -26,6 +28,7 @@
 #include <memory>
 #include <set>
 #include <thread>
+#include <utility>
 #include <vector>
 
 using Microsoft::WRL::ComPtr;
@@ -136,6 +139,113 @@ std::wstring SignedByText(PCUIDLIST_RELATIVE pidl) {
     }
 }
 
+std::wstring JoinText(const std::vector<std::wstring>& parts, const wchar_t* separator) {
+    std::wstring text;
+    for (const auto& part : parts) {
+        text += text.empty() ? part : separator + part;
+    }
+    return text;
+}
+
+std::wstring CountText(size_t count, const wchar_t* singular, const wchar_t* plural) {
+    return std::to_wstring(count) + L" " + (count == 1 ? singular : plural);
+}
+
+// Why Explorer may load the module: the extension points that name its COM classes, or "COM server" if none does.
+std::wstring RegisteredAsText(PCUIDLIST_RELATIVE pidl) {
+    const auto found = Registrations::Find(Pidl::GetPath(pidl));
+    if (found.extensionPoints.empty()) {
+        return found.classes.empty() ? L"" : L"COM server";
+    }
+    return JoinText(std::vector<std::wstring>(found.extensionPoints.begin(), found.extensionPoints.end()), L", ");
+}
+
+std::wstring ComClassesText(PCUIDLIST_RELATIVE pidl) {
+    constexpr size_t kShown = 3;
+    auto classes = Registrations::Find(Pidl::GetPath(pidl)).classes;
+    const size_t more = classes.size() > kShown ? classes.size() - kShown : 0;
+    classes.resize(classes.size() - more);
+    if (more > 0) {
+        classes.push_back(L"and " + std::to_wstring(more) + L" more");
+    }
+    return JoinText(classes, L"; ");
+}
+
+const std::optional<ModuleContents::Protections>& ProtectionsOf(PCUIDLIST_RELATIVE pidl) {
+    return ModuleHelpers::GetProtections(Pidl::GetPath(pidl), Pidl::GetBaseAddress(pidl));
+}
+
+// DEP isn't listed: 64-bit processes always use it.
+std::wstring ProtectionsText(PCUIDLIST_RELATIVE pidl) {
+    const auto& protections = ProtectionsOf(pidl);
+    if (!protections) {
+        return {};
+    }
+    std::vector<std::wstring> parts;
+    if (protections->aslr) {
+        parts.push_back(protections->is64Bit && !protections->highEntropyAslr ? L"ASLR (low entropy)" : L"ASLR");
+    }
+    if (protections->cfg) {
+        parts.push_back(L"CFG");
+    }
+    if (protections->cet) {
+        parts.push_back(L"CET");
+    }
+    return parts.empty() ? L"None" : JoinText(parts, L", ");
+}
+
+// For sorting, the fewest protections first. Low-entropy ASLR counts for less than the others.
+int ProtectionScore(PCUIDLIST_RELATIVE pidl) {
+    const auto& protections = ProtectionsOf(pidl);
+    if (!protections) {
+        return -1;
+    }
+    const int aslr = !protections->aslr ? 0 : protections->is64Bit && !protections->highEntropyAslr ? 1 : 2;
+    return aslr + (protections->cfg ? 2 : 0) + (protections->cet ? 2 : 0);
+}
+
+// Only loaded modules are checked.
+std::optional<ModuleContents::Hooks> HooksOf(PCUIDLIST_RELATIVE pidl) {
+    if (Pidl::GetUnloadTime(pidl) != 0) {
+        return std::nullopt;
+    }
+    return ModuleHelpers::GetHooks({ Pidl::GetPath(pidl), Pidl::GetBaseAddress(pidl), Pidl::GetSize(pidl),
+        Pidl::GetLoadTime(pidl) });
+}
+
+std::wstring HooksText(PCUIDLIST_RELATIVE pidl) {
+    const auto hooks = HooksOf(pidl);
+    if (!hooks) {
+        return {};
+    }
+    std::vector<std::wstring> parts;
+    auto add = [&](size_t count, const wchar_t* singular, const wchar_t* plural) {
+        if (count > 0) {
+            parts.push_back(CountText(count, singular, plural));
+        }
+    };
+    add(hooks->redirectedImports, L"redirected import", L"redirected imports");
+    add(hooks->redirectedExports, L"redirected export", L"redirected exports");
+    add(hooks->patchedExports, L"patched export", L"patched exports");
+    add(hooks->otherCodeChanges, L"other code change", L"other code changes");
+    return JoinText(parts, L", ");
+}
+
+// For sorting, the most hooked modules first, like the other columns that report problems: by the number of hooked
+// functions (redirected imports and exports, and patched exports), then by other code changes. Modules without
+// either come next, and unloaded ones, which aren't checked, last.
+int CompareHooks(PCUIDLIST_RELATIVE pidl1, PCUIDLIST_RELATIVE pidl2) {
+    auto counts = [](PCUIDLIST_RELATIVE pidl) {
+        const auto hooks = HooksOf(pidl);
+        if (!hooks) {
+            return std::pair<long long, long long>(-1, -1);
+        }
+        return std::pair<long long, long long>(
+            hooks->redirectedImports + hooks->redirectedExports + hooks->patchedExports, hooks->otherCodeChanges);
+    };
+    return CompareValues(counts(pidl2), counts(pidl1));
+}
+
 struct ColumnDef {
     const wchar_t* title;
     SHCOLSTATEF state;
@@ -167,7 +277,13 @@ constexpr ColumnDef kColumns[] = {
     { L"Loaded by", kTextColumn, 40, nullptr, [](PCUIDLIST_RELATIVE pidl) {
         return LoadStateOf(pidl).loadedBy;
     }},
+    { L"Registered as", kSlowTextColumn, 24, nullptr, RegisteredAsText },
     { L"Signed by", kSlowTextColumn, 24, nullptr, SignedByText },
+    { L"Protections", kSlowTextColumn, 16, nullptr, ProtectionsText,
+        [](PCUIDLIST_RELATIVE pidl1, PCUIDLIST_RELATIVE pidl2) {
+        return CompareValues(ProtectionScore(pidl1), ProtectionScore(pidl2));
+    }},
+    { L"Hooks", kSlowTextColumn, 24, nullptr, HooksText, CompareHooks },
     { L"References", kTextColumn, 10, nullptr, [](PCUIDLIST_RELATIVE pidl) {
         const long long references = ReferenceCountOf(pidl);
         return references < 0 ? std::wstring() : references == LLONG_MAX ? L"Pinned" : std::to_wstring(references);
@@ -203,6 +319,7 @@ constexpr ColumnDef kColumns[] = {
     { L"Architecture", kOptionalSlowTextColumn, 10, nullptr, [](PCUIDLIST_RELATIVE pidl) {
         return ImageInfoOf(pidl).machineType;
     }},
+    { L"COM classes", kOptionalSlowTextColumn, 40, nullptr, ComClassesText },
 };
 constexpr UINT kColumnCount = ARRAYSIZE(kColumns);
 constexpr UINT kColumnName = 0;
@@ -408,6 +525,9 @@ IFACEMETHODIMP ModuleFolder::EnumObjects(HWND, SHCONTF flags, IEnumIDList** enum
     if (!(flags & SHCONTF_FOLDERS)) {
         return S_FALSE;
     }
+    // Listing the folder again, as refreshing it does, checks again what can change while modules stay loaded.
+    Registrations::Refresh();
+    ModuleHelpers::ForgetHooks();
 
     // The loaded modules, then the ghosts of recently unloaded ones.
     EnumIDList::Items items;
@@ -518,12 +638,11 @@ IFACEMETHODIMP ModuleFolder::CreateViewObject(HWND owner, REFIID riid, void** pp
     *ppv = nullptr;
     if (IsEqualIID(riid, IID_IShellView)) {
         Log::Write(Log::Level::Info, L"CreateViewObject called");
-        // Without a folder PIDL there is nothing to send change notifications for.
+        // Without a folder PIDL there is nothing to send change notifications for; the callback then only picks
+        // the view mode.
         ComPtr<IShellFolderViewCB> callback;
-        if (rootPidl_) {
-            RETURN_IF_FAILED(Microsoft::WRL::MakeAndInitialize<FolderViewCallback>(callback.GetAddressOf(),
-                rootPidl_.get()));
-        }
+        RETURN_IF_FAILED(Microsoft::WRL::MakeAndInitialize<FolderViewCallback>(callback.GetAddressOf(),
+            rootPidl_.get()));
         SFV_CREATE sfv = {};
         sfv.cbSize = sizeof(sfv);
         sfv.pshf = this;
@@ -584,6 +703,15 @@ IFACEMETHODIMP ModuleFolder::GetUIObjectOf(HWND owner, UINT cidl, PCUITEMID_CHIL
         RETURN_IF_FAILED(Microsoft::WRL::MakeAndInitialize<ModuleIcon>(&icon, Pidl::GetPath(apidl[0]),
             Pidl::GetBaseAddress(apidl[0])));
         return icon.CopyTo(riid, ppv);
+    }
+    if (cidl == 1 && (IsEqualIID(riid, IID_IThumbnailProvider) || IsEqualIID(riid, IID_IExtractImage))) {
+        if (!Pidl::IsModule(apidl[0])) {
+            return E_INVALIDARG;
+        }
+        ComPtr<IThumbnailProvider> thumbnail;
+        RETURN_IF_FAILED(Microsoft::WRL::MakeAndInitialize<ModuleThumbnail>(&thumbnail, Pidl::GetPath(apidl[0]),
+            Pidl::GetBaseAddress(apidl[0]), Pidl::GetUnloadTime(apidl[0]) == 0));
+        return thumbnail.CopyTo(riid, ppv);
     }
     if (cidl == 0) {
         return E_NOINTERFACE;

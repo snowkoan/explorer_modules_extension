@@ -38,7 +38,7 @@ BYTE* BytesOf(PITEMID_CHILD pidl) {
 bool IsValidEntry(const EntryData& data) {
     using ModuleContents::Kind;
     using ModuleContents::Status;
-    if (data.status > static_cast<WORD>(Status::Redirected) || data.delayLoaded > 1) {
+    if (data.status > static_cast<WORD>(Status::Patched) || data.delayLoaded > 1) {
         return false;
     }
     switch (static_cast<Kind>(data.kind)) {
@@ -162,7 +162,7 @@ UniqueChild CreateEntry(const ModuleContents::Entry& entry) {
     }
     const EntryData data = { kEntrySignature, kEntryVersion, static_cast<WORD>(entry.kind),
         static_cast<WORD>(entry.list), entry.ordinal, entry.rva, entry.size, entry.characteristics, entry.address,
-        static_cast<WORD>(entry.status), static_cast<WORD>(entry.delayLoaded) };
+        static_cast<WORD>(entry.status), static_cast<WORD>(entry.delayLoaded), entry.changes, entry.changedBytes };
     BYTE* bytes = BytesOf(pidl.get());
     memcpy(bytes + sizeof(USHORT), &data, sizeof(data));
     size_t offset = kEntryHeaderSize;
@@ -198,6 +198,8 @@ std::optional<ModuleContents::Entry> GetEntry(PCUIDLIST_RELATIVE pidl) {
     entry.address = data.address;
     entry.status = static_cast<ModuleContents::Status>(data.status);
     entry.delayLoaded = data.delayLoaded != 0;
+    entry.changes = data.changes;
+    entry.changedBytes = data.changedBytes;
     entry.name = std::move((*strings)[0]);
     entry.forwardedTo = std::move((*strings)[1]);
     entry.module = std::move((*strings)[2]);
